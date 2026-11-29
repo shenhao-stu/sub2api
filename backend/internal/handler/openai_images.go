@@ -329,7 +329,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 				}
 			}()
 			if account.IsGrokOAuth() {
-				return h.gatewayService.ForwardGrokMedia(requestCtx, c, account, service.GrokMediaEndpointImagesGenerations, "", body, parsed.ContentType)
+				return h.gatewayService.ForwardPersonalGrokImage(requestCtx, c, account, body, parsed.ContentType)
 			}
 			forwardCtx := requestCtx
 			if usingNano {

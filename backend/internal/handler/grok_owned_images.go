@@ -73,7 +73,7 @@ func personalGrokImagePool(policy string, group *service.Group, parsed *service.
 	if !strings.EqualFold(parsed.Size, "1k") && !strings.EqualFold(parsed.Size, "2k") && seen["size"] {
 		return 0, false
 	}
-	if parsed.ResponseFormat != "url" && parsed.ResponseFormat != "b64_json" {
+	if seen["response_format"] && parsed.ResponseFormat != "url" && parsed.ResponseFormat != "b64_json" {
 		return 0, false
 	}
 	return pool, true

@@ -708,6 +708,26 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 	body []byte,
 	contentType string,
 ) (*OpenAIForwardResult, error) {
+	return s.forwardGrokMedia(ctx, c, account, endpoint, requestID, body, contentType, false)
+}
+
+// ForwardPersonalGrokImage preserves the dedicated Images group's historical
+// URL and Base64 default for one generation. Direct Grok Media keeps its own format.
+func (s *OpenAIGatewayService) ForwardPersonalGrokImage(ctx context.Context, c *gin.Context, account *Account, body []byte, contentType string) (*OpenAIForwardResult, error) {
+	dualFormat := !gjson.GetBytes(body, "response_format").Exists()
+	return s.forwardGrokMedia(ctx, c, account, GrokMediaEndpointImagesGenerations, "", body, contentType, dualFormat)
+}
+
+func (s *OpenAIGatewayService) forwardGrokMedia(
+	ctx context.Context,
+	c *gin.Context,
+	account *Account,
+	endpoint GrokMediaEndpoint,
+	requestID string,
+	body []byte,
+	contentType string,
+	includeImageBase64 bool,
+) (*OpenAIForwardResult, error) {
 	startTime := time.Now()
 	if account == nil {
 		return nil, fmt.Errorf("grok account is required")
@@ -862,8 +882,43 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 			return nil, fmt.Errorf("persist video receipt: %w", err)
 		}
 	}
+	if includeImageBase64 {
+		respBody, err = s.completePersonalGrokImage(upstreamCtx, account, respBody)
+		if err != nil {
+			// The image was already generated. Preserve its actual usage and never
+			// submit a second generation to repair a failed artifact download.
+			writeGrokMediaErrorResponse(c, http.StatusBadGateway, "image_result_unavailable", "The image was generated but its complete result could not be retrieved.")
+			return result, err
+		}
+		resp.Header.Del("Content-Length")
+		resp.Header.Del("ETag")
+		resp.Header.Del("Content-MD5")
+	}
 	writeGrokMediaResponse(c, resp, respBody, s.responseHeaderFilter)
 	return result, nil
+}
+
+func (s *OpenAIGatewayService) completePersonalGrokImage(ctx context.Context, account *Account, body []byte) ([]byte, error) {
+	items := gjson.GetBytes(body, "data")
+	if !items.IsArray() || len(items.Array()) != 1 {
+		return nil, fmt.Errorf("unexpected Grok image count")
+	}
+	item := items.Array()[0]
+	rawURL := item.Get("url").String()
+	asset, err := url.Parse(rawURL)
+	if err != nil || asset.Scheme != "https" || !strings.EqualFold(asset.Hostname(), "imgen.x.ai") ||
+		(asset.Port() != "" && asset.Port() != "443") || asset.User != nil || asset.Fragment != "" {
+		return nil, fmt.Errorf("unexpected Grok image asset URL")
+	}
+	if item.Get("b64_json").String() != "" {
+		return body, nil
+	}
+	encoded, err := s.fetchOpenAIImageURLBase64(WithHTTPUpstreamRedirectsDisabled(ctx), account, rawURL)
+	if err != nil {
+		// Transport errors can include the signed asset URL.
+		return nil, fmt.Errorf("Grok image download did not complete")
+	}
+	return sjson.SetBytes(body, "data.0.b64_json", encoded)
 }
 
 func (s *OpenAIGatewayService) forwardGrokMediaVideoContent(

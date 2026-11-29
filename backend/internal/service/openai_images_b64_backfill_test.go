@@ -379,3 +379,28 @@ func TestOpenAIGatewayServiceForwardImages_APIKeyLeavesURLOnlyResponseWhenDisabl
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Equal(t, upstreamBody, rec.Body.String())
 }
+
+func TestPersonalGrokImageDefaultDownloadsOnlyReturnedArtifact(t *testing.T) {
+	const asset = "https://imgen.x.ai/fixture.jpeg?signature=synthetic"
+	original := []byte(`{"created":42,"data":[{"url":"` + asset + `","mime_type":"image/png"}]}`)
+	up := &httpUpstreamRecorder{resp: b64BackfillImageResponse(200, "image/png", b64BackfillPNGBytes)}
+	svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: up}
+	out, err := svc.completePersonalGrokImage(context.Background(), &Account{ID: 8}, original)
+	require.NoError(t, err)
+	require.Equal(t, asset, gjson.GetBytes(out, "data.0.url").String())
+	require.Equal(t, base64.StdEncoding.EncodeToString(b64BackfillPNGBytes), gjson.GetBytes(out, "data.0.b64_json").String())
+	require.Len(t, up.requests, 1)
+	require.Equal(t, http.MethodGet, up.lastReq.Method)
+	require.Empty(t, up.lastReq.Header.Get("Authorization"))
+	require.True(t, HTTPUpstreamRedirectsDisabled(up.lastReq.Context()))
+	for _, invalid := range []string{"https://example.com/img", "https://imgen.x.ai.example.com/img", "http://imgen.x.ai/img", "https://name@imgen.x.ai/img", "https://imgen.x.ai:444/img"} {
+		_, err := svc.completePersonalGrokImage(context.Background(), &Account{ID: 8}, []byte(`{"data":[{"url":"`+invalid+`"}]}`))
+		require.Error(t, err)
+	}
+	require.Len(t, up.requests, 1)
+	up.resp = b64BackfillImageResponse(503, "text/plain", []byte("unavailable"))
+	_, err = svc.completePersonalGrokImage(context.Background(), &Account{ID: 8}, original)
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "signature")
+	require.Len(t, up.requests, 2)
+}

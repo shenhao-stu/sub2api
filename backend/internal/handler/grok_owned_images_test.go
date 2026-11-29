@@ -41,6 +41,30 @@ func TestPersonalGrokImagePoolFence(t *testing.T) {
 	}
 }
 
+func TestPersonalGrokDefaultFormatIsScoped(t *testing.T) {
+	const model = "grok-imagine-image-2.0"
+	group := service.Group{ID: 410, Platform: service.PlatformOpenAI}
+	req := service.OpenAIImagesRequest{Model: model, N: 1}
+	for _, tc := range []struct {
+		body string
+		want bool
+	}{
+		{`{"model":"grok-imagine-image-2.0","prompt":"cup"}`, true},
+		{`{"model":"grok-imagine-image-2.0","prompt":"cup","response_format":""}`, false},
+		{`{"model":"grok-imagine-image-2.0","prompt":"cup","size":"1024x1024"}`, false},
+	} {
+		if strings.Contains(tc.body, "1024x1024") {
+			req.Size = "1024x1024"
+		} else {
+			req.Size = ""
+		}
+		_, ok := personalGrokImagePool("410/700/"+model, &group, &req, model, "", []byte(tc.body))
+		if ok != tc.want {
+			t.Errorf("unexpected eligibility for %s: got %t", tc.body, ok)
+		}
+	}
+}
+
 // Exercise the public Images handler. A typed empty upstream 200 is ambiguous,
 // and must terminate even if a second selected provider was available.
 func TestPersonalGrokImagesOneNativeDispatch(t *testing.T) {
@@ -100,7 +124,9 @@ func TestPersonalImagesRecordClientGroupOnly(t *testing.T) {
 		eligible         bool
 		expected         int64
 		credentialsReady bool
-	}{{"personal", true, 777, true}, {"origin after negative eligibility", false, 710, true}, {"origin after predispatch auth rejection", true, 710, false}} {
+		defaultFormat    bool
+		assetCode        int
+	}{{"personal", true, 777, true, false, 0}, {"origin after negative eligibility", false, 710, true, false, 0}, {"origin after predispatch auth rejection", true, 710, false, false, 0}, {"default dual result", true, 777, true, true, 200}, {"default download failed after generation", true, 777, true, true, 503}} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("SUB2API_PERSONAL_GROK_IMAGE_POOL", "410/24/grok-imagine-image-2.0")
 			cfg := &config.Config{RunMode: config.RunModeSimple}
@@ -116,7 +142,18 @@ func TestPersonalImagesRecordClientGroupOnly(t *testing.T) {
 				repo.accounts[0].Credentials["expires_at"] = time.Now().Add(30 * time.Minute).Format(time.RFC3339)
 			}
 			response := `{"data":[{"b64_json":"aW1hZ2UtZml4dHVyZQ=="}]}`
+			if tc.defaultFormat {
+				response = `{"data":[{"url":"https://imgen.x.ai/fixture"}]}`
+			}
+			postCount := 0
 			up := &grokMediaSlotUpstream{call: func(r *http.Request, id int64) (*http.Response, error) {
+				if r.Method == http.MethodGet {
+					if r.URL.Host != "imgen.x.ai" || r.Header.Get("Authorization") != "" {
+						t.Fatal("unexpected artifact request")
+					}
+					return &http.Response{StatusCode: tc.assetCode, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("\x89PNG\r\n\x1a\nfixture"))}, nil
+				}
+				postCount++
 				if id != tc.expected {
 					t.Errorf("wrong provider id %d", id)
 				}
@@ -130,6 +167,9 @@ func TestPersonalImagesRecordClientGroupOnly(t *testing.T) {
 			h.personalImageIntents = &imageClaimTestStore{}
 			h.grokMediaEligibilityProber = grokMediaSlotProber(func(context.Context, int64) (bool, string, error) { return tc.eligible, "fixture", nil })
 			body := `{"model":"grok-imagine-image-2.0","prompt":"fixture","response_format":"b64_json"}`
+			if tc.defaultFormat {
+				body = `{"model":"grok-imagine-image-2.0","prompt":"fixture"}`
+			}
 			w := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(w)
 			c.Request = httptest.NewRequest("POST", "/v1/images/generations", strings.NewReader(body))
@@ -140,7 +180,16 @@ func TestPersonalImagesRecordClientGroupOnly(t *testing.T) {
 			c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{ID: 99, UserID: 100, GroupID: &groupID, Group: group, User: &service.User{ID: 100}})
 			c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: 100, Concurrency: 5})
 			h.Images(c)
-			if up.calls != 1 || w.Code != 200 || !strings.Contains(w.Body.String(), "aW1hZ2UtZml4dHVyZQ==") {
+			wantCalls, wantStatus, wantField := 1, 200, "aW1hZ2UtZml4dHVyZQ=="
+			if tc.defaultFormat {
+				wantCalls, wantField = 2, "iVBOR"
+				if tc.assetCode == 503 {
+					wantStatus, wantField = 502, "image_result_unavailable"
+				} else if !strings.Contains(w.Body.String(), "https://imgen.x.ai/fixture") {
+					t.Fatal("missing image URL")
+				}
+			}
+			if postCount != 1 || up.calls != wantCalls || w.Code != wantStatus || !strings.Contains(w.Body.String(), wantField) {
 				t.Fatalf("calls=%d status=%d body=%s", up.calls, w.Code, w.Body.String())
 			}
 			if len(usage.logs) != 1 || usage.logs[0].GroupID == nil || *usage.logs[0].GroupID != 410 || usage.logs[0].APIKeyID != 99 || usage.logs[0].AccountID != tc.expected || usage.logs[0].ImageCount != 1 {
