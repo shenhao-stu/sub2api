@@ -33,7 +33,7 @@ const (
 	GrokMediaEndpointVideoContent      GrokMediaEndpoint = "video_content"
 
 	// Official xAI Imagine image-edit limit.
-	grokMediaMaxEditSourceImages = 3
+	grokMediaMaxEditSourceImages = 5
 )
 
 func (e GrokMediaEndpoint) RequiresRequestBody() bool {
@@ -57,19 +57,27 @@ func (e GrokMediaEndpoint) IsGenerationRequest() bool {
 }
 
 type GrokMediaRequestInfo struct {
-	Model           string
-	Prompt          string
-	N               int
-	Size            string
-	SizeTier        string
-	AspectRatio     string
-	ImageResolution string
-	Resolution      string
-	DurationSeconds int
-	InputImageURLs  []string
-	MaskImageURL    string
-	Uploads         []OpenAIImagesUpload
-	MaskUpload      *OpenAIImagesUpload
+	Model            string
+	Prompt           string
+	N                int
+	Size             string
+	SizeTier         string
+	AspectRatio      string
+	ImageResolution  string
+	Resolution       string
+	DurationSeconds  int
+	InputImageURLs   []string
+	sourceImageCount int // Excludes the edit mask. Counts file references as well as URLs.
+	MaskImageURL     string
+	Uploads          []OpenAIImagesUpload
+	MaskUpload       *OpenAIImagesUpload
+}
+
+func (r GrokMediaRequestInfo) ValidateImageEditSourceCount() error {
+	if r.sourceImageCount > grokMediaMaxEditSourceImages {
+		return fmt.Errorf("a maximum of %d source images is supported for image edits", grokMediaMaxEditSourceImages)
+	}
+	return nil
 }
 
 func (r GrokMediaRequestInfo) ModerationBody() []byte {
@@ -127,6 +135,7 @@ func ParseGrokMediaRequest(contentType string, body []byte) GrokMediaRequestInfo
 		parseGrokMediaJSONRequest(body, &info)
 	} else {
 		parseGrokMediaMultipartRequest(contentType, body, &info)
+		info.sourceImageCount = len(info.InputImageURLs) + len(info.Uploads)
 	}
 	info.Model = strings.TrimSpace(info.Model)
 	info.Prompt = strings.TrimSpace(info.Prompt)
@@ -164,11 +173,15 @@ func parseGrokMediaJSONRequest(body []byte, info *GrokMediaRequestInfo) {
 		switch {
 		case value.IsArray():
 			for _, item := range value.Array() {
+				info.sourceImageCount++
 				if imageURL := extractGrokMediaImageURL(item); imageURL != "" {
 					info.InputImageURLs = append(info.InputImageURLs, imageURL)
 				}
 			}
 		default:
+			if value.Type != gjson.Null {
+				info.sourceImageCount++
+			}
 			if imageURL := extractGrokMediaImageURL(value); imageURL != "" {
 				info.InputImageURLs = append(info.InputImageURLs, imageURL)
 			}
@@ -1092,6 +1105,9 @@ func prepareGrokMediaForwardBody(endpoint GrokMediaEndpoint, body []byte, conten
 	}
 
 	info := ParseGrokMediaRequest(contentType, body)
+	if err := info.ValidateImageEditSourceCount(); err != nil {
+		return nil, "", err
+	}
 	payload := make(map[string]any)
 	if info.Model != "" {
 		payload["model"] = info.Model
@@ -1125,14 +1141,10 @@ func prepareGrokMediaForwardBody(endpoint GrokMediaEndpoint, body []byte, conten
 		}
 		images = append(images, grokMediaImageObject(dataURL))
 	}
-	if len(images) > grokMediaMaxEditSourceImages {
-		return nil, "", fmt.Errorf("a maximum of %d source images is supported for image edits", grokMediaMaxEditSourceImages)
-	}
-	if len(images) > 0 {
+	if len(images) == 1 {
 		payload["image"] = images[0]
-		if len(images) > 1 {
-			payload["images"] = images
-		}
+	} else if len(images) > 1 {
+		payload["images"] = images
 	}
 
 	maskImageURL := strings.TrimSpace(info.MaskImageURL)
@@ -1156,8 +1168,8 @@ func prepareGrokMediaForwardBody(endpoint GrokMediaEndpoint, body []byte, conten
 
 func normalizeGrokMediaJSONImageRefs(body []byte) ([]byte, error) {
 	info := ParseGrokMediaRequest("application/json", body)
-	if len(info.InputImageURLs) > grokMediaMaxEditSourceImages {
-		return nil, fmt.Errorf("a maximum of %d source images is supported for image edits", grokMediaMaxEditSourceImages)
+	if err := info.ValidateImageEditSourceCount(); err != nil {
+		return nil, err
 	}
 	out := body
 	var err error

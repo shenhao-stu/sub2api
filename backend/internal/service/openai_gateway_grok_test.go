@@ -1158,13 +1158,46 @@ func TestPrepareGrokImageEditNormalizesOfficialImageObjects(t *testing.T) {
 	}
 }
 
-func TestPrepareGrokImageEditRejectsMoreThanThreeSources(t *testing.T) {
-	body := []byte(`{"images":["https://example.com/1.png","https://example.com/2.png","https://example.com/3.png","https://example.com/4.png"]}`)
-
-	out, _, err := prepareGrokMediaForwardBody(GrokMediaEndpointImagesEdits, body, "application/json")
-	require.Error(t, err)
-	require.Nil(t, out)
-	require.Contains(t, err.Error(), "maximum of 3 source images")
+func TestGrokEditSourceLimit(t *testing.T) {
+	for _, count := range []int{1, 3, 4, 5, 6} {
+		for _, encoding := range []string{"json", "multipart"} {
+			t.Run(fmt.Sprintf("%s/%d", encoding, count), func(t *testing.T) {
+				urls := make([]string, count)
+				for i := range urls {
+					urls[i] = fmt.Sprintf("https://example.com/%d.png", i)
+				}
+				body, err := json.Marshal(map[string]any{"images": urls, "mask": "https://example.com/mask.png"})
+				require.NoError(t, err)
+				contentType := "application/json"
+				if encoding == "multipart" {
+					var buf bytes.Buffer
+					w := multipart.NewWriter(&buf)
+					for _, u := range urls {
+						require.NoError(t, w.WriteField("image", u))
+					}
+					require.NoError(t, w.WriteField("mask", "https://example.com/mask.png"))
+					require.NoError(t, w.Close())
+					body, contentType = buf.Bytes(), w.FormDataContentType()
+				}
+				out, _, err := prepareGrokMediaForwardBody(GrokMediaEndpointImagesEdits, body, contentType)
+				if count > 5 {
+					require.ErrorContains(t, err, "maximum of 5 source images")
+					require.Nil(t, out)
+					return
+				}
+				require.NoError(t, err)
+				if encoding == "multipart" && count == 1 {
+					require.Equal(t, urls[0], gjson.GetBytes(out, "image.url").String())
+				} else {
+					require.False(t, gjson.GetBytes(out, "image").Exists())
+					require.EqualValues(t, count, gjson.GetBytes(out, "images.#").Int())
+					for i, u := range urls {
+						require.Equal(t, u, gjson.GetBytes(out, fmt.Sprintf("images.%d.url", i)).String())
+					}
+				}
+			})
+		}
+	}
 }
 
 func TestNormalizeGrokMediaModelForEndpoint(t *testing.T) {
