@@ -130,37 +130,13 @@ func (s *AntigravityGatewayService) handleSmartRetry(p antigravityRetryLoopParam
 		}
 	}
 
-	// 免费配额耗尽（QUOTA_EXHAUSTED）：上游已明确该账号在配额重置前不可用（重置时间通常以小时计），
-	// 同号指数退避重试只会多打必然失败的请求并白等数秒，积分路径还会被逐次重复尝试。
-	// 积分未接住时，按重试用尽时的同一套规则冷却账号，并像 RATE_LIMIT_EXCEEDED 长延迟一样立即切换账号。
-	if resp.StatusCode == http.StatusTooManyRequests &&
-		category == antigravity429QuotaExhausted &&
+	// A confirmed quota limit cannot improve by retrying the same account.
+	// Preserve the original 429 and reset information for the outer scheduler.
+	if resp.StatusCode == http.StatusTooManyRequests && category == antigravity429QuotaExhausted &&
 		p.account.Platform == PlatformAntigravity {
-		logger.LegacyPrintf("service.antigravity_gateway", "%s status=%d quota_exhausted account=%d body=%s (cool down and switch account, skip same-account retries)",
-			p.prefix, resp.StatusCode, p.account.ID, truncateForLog(respBody, 200))
-		// 切换信号到上层只剩 503，在这里保留上游 429 的原因供运维排查。
-		appendOpsUpstreamError(p.c, OpsUpstreamErrorEvent{
-			ProxyID:            opsUpstreamProxyID(p.account),
-			ProxyName:          opsUpstreamProxyName(p.account),
-			Platform:           p.account.Platform,
-			AccountID:          p.account.ID,
-			AccountName:        p.account.Name,
-			UpstreamStatusCode: resp.StatusCode,
-			UpstreamRequestID:  resp.Header.Get("x-request-id"),
-			Kind:               "failover",
-			Message:            sanitizeUpstreamErrorMessage(strings.TrimSpace(extractAntigravityErrorMessage(respBody))),
-			Detail:             s.getUpstreamErrorDetail(respBody),
-		})
 		s.applyAntigravity429Cooldown(p, resp, respBody)
-		s.clearStickySession(p.ctx, p.groupID, p.sessionHash)
-		return &smartRetryResult{
-			action: smartRetryActionBreakWithResp,
-			switchError: &AntigravityAccountSwitchError{
-				OriginalAccountID: p.account.ID,
-				RateLimitedModel:  p.requestedModel,
-				IsStickySession:   p.isStickySession,
-			},
-		}
+		resp.Body = io.NopCloser(bytes.NewReader(respBody))
+		return &smartRetryResult{action: smartRetryActionBreakWithResp, resp: resp}
 	}
 
 	// 情况1: retryDelay >= 阈值，限流模型并切换账号
