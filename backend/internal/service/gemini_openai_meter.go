@@ -20,15 +20,19 @@ type geminiOpenAIMeterState struct {
 
 // Intermediate counters may be partial. Only an intact, non-regressing meter
 // can produce final evidence; observed counters never become guessed zeroes.
-func (m *geminiOpenAIMeterState) observe(data []byte) {
+func (m *geminiOpenAIMeterState) observe(data []byte) bool {
 	raw := gjson.GetBytes(data, "usageMetadata")
-	if !raw.Exists() {
-		return
+	if raw.Type == gjson.Null {
+		return false
 	}
 	fields, ok := receiptObject([]byte(raw.Raw))
 	if !ok {
 		m.invalid = true
-		return
+		return false
+	}
+	// Empty metadata trailers carry no measurement and cannot confirm a terminal receipt.
+	if len(fields) == 0 {
+		return false
 	}
 	if m.counters == nil {
 		m.counters = map[string]int{}
@@ -50,7 +54,7 @@ func (m *geminiOpenAIMeterState) observe(data []byte) {
 		value, valid := receiptInteger(raw)
 		if !valid || value < next[name] {
 			m.invalid = true
-			return
+			return false
 		}
 		next[name] = value
 	}
@@ -58,7 +62,7 @@ func (m *geminiOpenAIMeterState) observe(data []byte) {
 		var details []json.RawMessage
 		if json.Unmarshal(rawDetails, &details) != nil || string(rawDetails) == "null" {
 			m.invalid = true
-			return
+			return false
 		}
 		image := 0
 		seen := map[string]bool{}
@@ -67,13 +71,13 @@ func (m *geminiOpenAIMeterState) observe(data []byte) {
 			var modality string
 			if !valid || json.Unmarshal(detail["modality"], &modality) != nil || modality == "" || seen[modality] {
 				m.invalid = true
-				return
+				return false
 			}
 			seen[modality] = true
 			count, valid := receiptInteger(detail["tokencount"])
 			if !valid {
 				m.invalid = true
-				return
+				return false
 			}
 			if modality == "IMAGE" {
 				image = count
@@ -81,7 +85,7 @@ func (m *geminiOpenAIMeterState) observe(data []byte) {
 		}
 		if image < next["imagetokens"] {
 			m.invalid = true
-			return
+			return false
 		}
 		next["imagetokens"] = image
 	} else if complete && next["imagetokens"] > 0 {
@@ -90,7 +94,7 @@ func (m *geminiOpenAIMeterState) observe(data []byte) {
 	prompt, cached, output, thoughts := next[names[0]], next[names[2]], next[names[1]], next[names[3]]
 	if (fields[names[1]] != nil && next["imagetokens"] > output) || output > math.MaxInt-thoughts || (fields[names[0]] != nil && cached > prompt) {
 		m.invalid = true
-		return
+		return false
 	}
 	m.counters = next
 	m.usage = ClaudeUsage{InputTokens: max(prompt-cached, 0), OutputTokens: output + thoughts, CacheReadInputTokens: cached, ImageOutputTokens: next["imagetokens"]}
@@ -98,6 +102,7 @@ func (m *geminiOpenAIMeterState) observe(data []byte) {
 	if complete && !m.invalid {
 		m.receipt = &UsageReceipt{InputTokens: m.usage.InputTokens, OutputTokens: m.usage.OutputTokens, CacheReadTokens: cached, ReasoningTokens: thoughts}
 	}
+	return m.receipt != nil
 }
 
 func geminiOpenAIStreamFailure(c *gin.Context, disconnected bool, fields openAIClientErrorFields, cause error, usage *ClaudeUsage) error {

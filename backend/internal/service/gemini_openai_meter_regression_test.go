@@ -120,6 +120,7 @@ func TestGeminiOpenAIMeterIntermediateAndInvalidCounters(t *testing.T) {
 func TestGeminiOpenAIStreamRejectsUnreliableTerminal(t *testing.T) {
 	for _, tc := range []struct{ name, tail, code string }{
 		{"meter only before terminal", `data: {"usageMetadata":{"promptTokenCount":19,"cachedContentTokenCount":5,"candidatesTokenCount":3,"thoughtsTokenCount":2}}` + "\n\n" + `data: {"candidates":[{"finishReason":"STOP"}]}` + "\n\n", "upstream_incomplete_response"},
+		{"empty terminal meter after earlier counters", `data: {"usageMetadata":{"promptTokenCount":19,"cachedContentTokenCount":5,"candidatesTokenCount":3,"thoughtsTokenCount":2}}` + "\n\n" + `data: {"candidates":[{"finishReason":"STOP"}],"usageMetadata":{}}` + "\n\n", "upstream_incomplete_response"},
 		{"data after DONE", geminiMeterFinal + "data: [DONE]\n\n" + geminiMeterText, "invalid_upstream_terminal"},
 		{"error after final", geminiMeterFinal + `data: {"error":{"code":503,"message":"synthetic unavailable"}}` + "\n\n", `"status_code":503`},
 		{"malformed after final", geminiMeterFinal + "data: {broken\n\n", "malformed_upstream_stream"},

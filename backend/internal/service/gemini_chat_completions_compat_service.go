@@ -828,7 +828,7 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(c 
 					if err := decodeGeminiChatObject(rawBytes, &geminiResp); err != nil {
 						upstreamFailure = &openAIClientErrorFields{Type: "upstream_error", Code: "malformed_upstream_stream", Message: "Upstream sent malformed stream data", StatusCode: 502}
 					} else {
-						nativeMeter.observe(rawBytes)
+						frameHasReceipt := nativeMeter.observe(rawBytes)
 						usage = nativeMeter.usage
 						if fields := geminiOpenAIErrorFields(rawBytes); fields != nil {
 							upstreamFailure = fields
@@ -846,7 +846,7 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(c 
 						if fr := extractGeminiFinishReason(geminiResp); fr != "" {
 							finishReason = fr
 						}
-						if finishReason != "" && gjson.GetBytes(rawBytes, "usageMetadata").Exists() && nativeMeter.receipt != nil {
+						if finishReason != "" && frameHasReceipt {
 							finalMeterSeen = true
 						}
 
