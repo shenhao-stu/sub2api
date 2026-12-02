@@ -30,7 +30,7 @@ func TestGrokVisionMinPixels(t *testing.T) {
 	edge := pixelTestPNG(t, 16, 32)
 	url := "https://example.invalid/private-image"
 	content := []map[string]string{{"type": "input_image", "image_url": small, "detail": "high"}, {"type": "input_image", "image_url": edge}, {"type": "input_image", "image_url": url}, {"type": "input_text", "text": small}}
-	for _, model := range []string{"grok-4.7", "grok-4.6"} {
+	for _, model := range []string{"grok-4.7", "grok-4.6", "grok-4.5"} {
 		raw, _ := json.Marshal(map[string]any{"input": []any{map[string]any{"role": "user", "content": content}, map[string]any{"type": "function_call_output", "call_id": "call_test", "output": content}}})
 		saved := bytes.Clone(raw)
 		patched, err := patchGrokResponsesBody(raw, model)
@@ -42,7 +42,7 @@ func TestGrokVisionMinPixels(t *testing.T) {
 		}
 		for _, prefix := range []string{"input.0.content.0", "input.2.content.1"} {
 			val := gjson.GetBytes(patched, prefix+".image_url").String()
-			if model == "grok-4.7" {
+			if model != "grok-4.5" {
 				data, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(val, "data:image/png;base64,"))
 				if err != nil {
 					t.Fatal(err)

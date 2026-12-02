@@ -43,8 +43,8 @@ func TestGrokNullInputIsTerminal(t *testing.T) {
 	}
 }
 
-func TestGrok46InlineVisionMinimumSide(t *testing.T) {
-	for _, tc := range []struct{ w, h, x, y int }{{1, 1, 8, 8}, {20, 1, 160, 8}, {8, 8, 8, 8}, {16, 16, 16, 16}} {
+func TestGrok46InlineVisionMinimumSideAndArea(t *testing.T) {
+	for _, tc := range []struct{ w, h, x, y int }{{1, 1, 23, 23}, {20, 1, 160, 8}, {8, 8, 24, 24}, {16, 16, 32, 32}, {64, 8, 64, 8}, {1, 513, 1, 513}} {
 		uri := pixelTestPNG(t, tc.w, tc.h)
 		body := []byte(`{"input":[{"role":"user","content":[{"type":"input_image","image_url":"` + uri + `"}]}]}`)
 		out, err := patchGrokResponsesBody(body, "grok-4.6")

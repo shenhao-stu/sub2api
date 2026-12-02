@@ -76,28 +76,24 @@ func fitGrokTinyImageURL(url, model string) string {
 	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
 		return ""
 	}
-	var scale int
+	short, long := min(cfg.Width, cfg.Height), max(cfg.Width, cfg.Height)
+	scale := 1
 	switch model {
 	case "grok-4.6":
-		// Grok 4.6 requires at least eight pixels along each axis.
-		short := min(cfg.Width, cfg.Height)
-		if short >= 8 {
-			return ""
-		}
-		scale = (8 + short - 1) / short
-		// Cap work and allocation for extremely narrow untrusted images.
-		if max(cfg.Width, cfg.Height) > 4096/scale {
-			return ""
+		if short < 8 {
+			scale = (8 + short - 1) / short
 		}
 	case "grok-4.7":
-		if cfg.Width >= 512 || cfg.Height >= 512 || cfg.Width*cfg.Height >= 512 {
-			return ""
-		}
-		scale = 2
-		for cfg.Width*cfg.Height*scale*scale < 512 {
-			scale++
-		}
+		// Only the total-pixel constraint applies on this route.
 	default:
+		return ""
+	}
+	// Both decoders require at least 512 pixels. Bounding the long axis
+	// before multiplying also avoids overflow on untrusted dimensions.
+	for long < 512 && short*long*scale*scale < 512 {
+		scale++
+	}
+	if scale == 1 || long > 4096/scale {
 		return ""
 	}
 	// Conversion to PNG cannot preserve animation, EXIF orientation or custom
