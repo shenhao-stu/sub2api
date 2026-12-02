@@ -41,7 +41,7 @@ func TestGrokUnknownInputItemTypeClassificationIsNarrow(t *testing.T) {
 		{"server error remains retryable", 503, `{"error":{"message":"temporarily unavailable"}}`, false, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			require.Equal(t, tt.terminal, isGrokUnknownInputItemTypeError(tt.status, []byte(tt.body)))
+			require.Equal(t, tt.terminal, isGrokResponsesInputSchemaError(tt.status, []byte(tt.body)))
 			require.Equal(t, tt.failover, (&OpenAIGatewayService{}).shouldFailoverGrokUpstreamError(tt.status, []byte(tt.body)))
 		})
 	}

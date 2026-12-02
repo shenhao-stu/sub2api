@@ -74,7 +74,7 @@ func TestGrokVisionTinyImageFormats(t *testing.T) {
 		t.Fatal(err)
 	}
 	tiny := "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(jpegData.Bytes())
-	url := fitGrokTinyImageURL(tiny)
+	url := fitGrokTinyImageURL(tiny, "grok-4.7")
 	b, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(url, "data:image/png;base64,"))
 	if err != nil {
 		t.Fatal(err)
@@ -84,7 +84,7 @@ func TestGrokVisionTinyImageFormats(t *testing.T) {
 		t.Fatalf("1x1 JPEG output: %+v %v", cfg, err)
 	}
 	for _, s := range []string{"data:image/png;base64,broken!", "data:image/png;base64,AA==", "data:image/gif;base64,R0lG", "https://example.invalid/image", pixelTestPNG(t, 32, 16)} {
-		if fitGrokTinyImageURL(s) != "" {
+		if fitGrokTinyImageURL(s, "grok-4.7") != "" {
 			t.Fatal("unexpected rewrite")
 		}
 	}

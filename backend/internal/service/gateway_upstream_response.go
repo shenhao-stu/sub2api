@@ -107,7 +107,7 @@ func sseEventIndex(event map[string]any) (int, bool) {
 // 的 400 不是签名缺失问题，retry 任何 thinking 变形都会破坏「原样回传」契约——直接透传
 // 错误给客户端。详见 thinking_protocol.go。
 func (s *GatewayService) shouldRectifySignatureError(ctx context.Context, account *Account, respBody []byte, mappedModel string) bool {
-	if !ShouldRectifyThinkingSignatureError(mappedModel) {
+	if !ShouldRectifyThinkingSignatureError(mappedModel) || isBoundThinkingPrefixError(extractUpstreamErrorMessage(respBody)) {
 		return false
 	}
 	if account.Type == AccountTypeAPIKey {
@@ -158,6 +158,11 @@ func matchSignaturePatterns(respBody []byte, patterns []string) bool {
 		}
 	}
 	return false
+}
+
+func isBoundThinkingPrefixError(message string) bool {
+	message = strings.ToLower(message)
+	return strings.Contains(message, "signature") && strings.Contains(message, "thinking block is bound to the preceding conversation prefix")
 }
 
 // isThinkingBlockSignatureError 检测是否是thinking block相关错误
@@ -419,6 +424,19 @@ func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Res
 		Message:            upstreamMsg,
 		Detail:             upstreamDetail,
 	})
+
+	// This upstream rejection identifies a specific signed conversation history.
+	// Preserve the refusal and avoid transforming or retrying the signed turn.
+	if resp.StatusCode == http.StatusBadRequest && account.Platform == PlatformAnthropic && isBoundThinkingPrefixError(upstreamMsg) {
+		message := upstreamMsg + ". Continue with the original system prompt, tools and message history. If the original history is unavailable, start a new conversation."
+		clientError := gin.H{"type": "error", "error": gin.H{"type": "invalid_request_error", "code": "thinking_prefix_mismatch", "message": message}}
+		if requestID := firstNonEmpty(resp.Header.Get("request-id"), resp.Header.Get("x-request-id"), gjson.GetBytes(body, "request_id").String()); requestID != "" {
+			clientError["request_id"] = requestID
+		}
+		MarkResponseCommitted(c)
+		WriteAnthropicErrorResponse(c, http.StatusBadRequest, clientError)
+		return nil, fmt.Errorf("upstream error: 400 thinking_prefix_mismatch")
+	}
 
 	// A consumed attempt cannot become a failover or a rewritten retryable error.
 	if readErr == nil && isAnthropicConsumedError(account, resp.StatusCode, body) {

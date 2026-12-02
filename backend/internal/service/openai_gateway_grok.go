@@ -62,6 +62,10 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 	if isGrokImageGenerationModel(upstreamModel) {
 		return nil, fmt.Errorf("model %s is an image model and is not available on the Responses endpoint; use /v1/images/generations instead", upstreamModel)
 	}
+	if err := ValidateGrokResponsesInput(body); err != nil {
+		writeGrokResponsesRequestError(c, http.StatusBadRequest, err.Error(), "input")
+		return nil, err
+	}
 	restoredBody, err := s.restoreGrokCompactState(body)
 	if err != nil {
 		writeGrokResponsesRequestError(c, http.StatusBadRequest, "Invalid Grok compaction state", "input")
@@ -163,7 +167,7 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 		if resp.Body != nil {
 			_ = resp.Body.Close()
 		}
-		if isGrokUnknownInputItemTypeError(resp.StatusCode, respBody) {
+		if isGrokResponsesInputSchemaError(resp.StatusCode, respBody) {
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 			break
 		}
@@ -225,7 +229,7 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 			Detail:               upstreamDetail,
 			UpstreamResponseBody: upstreamDetail,
 		})
-		if isGrokUnknownInputItemTypeError(resp.StatusCode, respBody) {
+		if isGrokResponsesInputSchemaError(resp.StatusCode, respBody) {
 			writeGrokResponsesRequestError(c, http.StatusUnprocessableEntity, upstreamMsg, "input")
 			return nil, fmt.Errorf("grok request input type rejected: %s", upstreamMsg)
 		}
@@ -586,6 +590,16 @@ func trimGrokInvalidEncryptedContentRetryBody(body []byte) ([]byte, bool, error)
 		return nil, false, err
 	}
 	return retryBody, true, nil
+}
+
+// ValidateGrokResponsesInput accepts the object shorthand normalized by our adapter.
+// Omitted input is distinct from explicit null, including on continuation requests.
+func ValidateGrokResponsesInput(body []byte) error {
+	input := gjson.GetBytes(body, "input")
+	if input.Exists() && input.Type != gjson.String && !input.IsArray() && !input.IsObject() {
+		return errors.New("input must be text, an input item, or an array of input items")
+	}
+	return nil
 }
 
 func patchGrokResponsesBody(body []byte, upstreamModel string) ([]byte, error) {

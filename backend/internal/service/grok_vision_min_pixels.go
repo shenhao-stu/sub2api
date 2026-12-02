@@ -17,7 +17,7 @@ import (
 
 // Grok 4.7 rejects vision inputs under 512 total pixels. Replicate each pixel
 // by an integer factor; keep the caller's original request for accounting.
-func fitGrokTinyVisionInputs(items []any) bool {
+func fitGrokTinyVisionInputs(items []any, model string) bool {
 	changed := false
 	// Bound work on untrusted data URLs, including malformed images.
 	bytesLeft, attemptsLeft := 2<<20, 64
@@ -38,7 +38,7 @@ func fitGrokTinyVisionInputs(items []any) bool {
 				continue
 			}
 			bytesLeft -= len(url)
-			if updated := fitGrokTinyImageURL(url); updated != "" {
+			if updated := fitGrokTinyImageURL(url, model); updated != "" {
 				holder[field] = updated
 				changed = true
 			}
@@ -51,7 +51,7 @@ func fitGrokTinyVisionInputs(items []any) bool {
 	return changed
 }
 
-func fitGrokTinyImageURL(url string) string {
+func fitGrokTinyImageURL(url, model string) string {
 	header, data, ok := strings.Cut(url, ",")
 	if !ok {
 		return ""
@@ -73,7 +73,31 @@ func fitGrokTinyImageURL(url string) string {
 		return ""
 	}
 	cfg, err := config(bytes.NewReader(raw))
-	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width >= 512 || cfg.Height >= 512 || cfg.Width*cfg.Height >= 512 {
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return ""
+	}
+	var scale int
+	switch model {
+	case "grok-4.6":
+		// Grok 4.6 requires at least eight pixels along each axis.
+		short := min(cfg.Width, cfg.Height)
+		if short >= 8 {
+			return ""
+		}
+		scale = (8 + short - 1) / short
+		// Cap work and allocation for extremely narrow untrusted images.
+		if max(cfg.Width, cfg.Height) > 4096/scale {
+			return ""
+		}
+	case "grok-4.7":
+		if cfg.Width >= 512 || cfg.Height >= 512 || cfg.Width*cfg.Height >= 512 {
+			return ""
+		}
+		scale = 2
+		for cfg.Width*cfg.Height*scale*scale < 512 {
+			scale++
+		}
+	default:
 		return ""
 	}
 	// Conversion to PNG cannot preserve animation, EXIF orientation or custom
@@ -87,10 +111,6 @@ func fitGrokTinyImageURL(url string) string {
 	if err != nil {
 		return ""
 	}
-	scale := 2
-	for cfg.Width*cfg.Height*scale*scale < 512 {
-		scale++
-	}
 	dst := image.NewNRGBA64(image.Rect(0, 0, cfg.Width*scale, cfg.Height*scale))
 	draw.NearestNeighbor.Scale(dst, dst.Bounds(), img, img.Bounds(), draw.Src, nil)
 	var encoded bytes.Buffer
@@ -102,7 +122,7 @@ func fitGrokTinyImageURL(url string) string {
 
 // Fit raw Chat pictures after routing and cache identity selection. Unknown
 // message fields and JSON number precision survive the outbound rewrite.
-func fitGrokTinyChatImages(body []byte) ([]byte, error) {
+func fitGrokTinyChatImages(body []byte, model string) ([]byte, error) {
 	if !bytes.Contains(body, []byte("image_url")) {
 		return body, nil
 	}
@@ -116,7 +136,7 @@ func fitGrokTinyChatImages(body []byte) ([]byte, error) {
 	if err := dec.Decode(&items); err != nil {
 		return nil, err
 	}
-	if !fitGrokTinyVisionInputs(items) {
+	if !fitGrokTinyVisionInputs(items, model) {
 		return body, nil
 	}
 	return sjson.SetBytes(body, "messages", items)

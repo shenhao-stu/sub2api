@@ -324,7 +324,7 @@ func (s *OpenAIGatewayService) shouldFailoverGrokUpstreamError(statusCode int, r
 	if statusCode == http.StatusRequestEntityTooLarge {
 		return false
 	}
-	if isGrokContentPolicyRejection(statusCode, responseBody) || isGrokOpaqueForbidden(statusCode, responseBody) || isGrokUnknownInputItemTypeError(statusCode, responseBody) {
+	if isGrokContentPolicyRejection(statusCode, responseBody) || isGrokOpaqueForbidden(statusCode, responseBody) || isGrokResponsesInputSchemaError(statusCode, responseBody) {
 		return false
 	}
 	// A 422 emitted by xAI's ModelInput decoder is account/runtime compatibility,
@@ -341,7 +341,7 @@ func (s *OpenAIGatewayService) shouldFailoverGrokUpstreamError(statusCode int, r
 	return s.shouldFailoverUpstreamError(statusCode)
 }
 
-func isGrokUnknownInputItemTypeError(statusCode int, responseBody []byte) bool {
+func isGrokResponsesInputSchemaError(statusCode int, responseBody []byte) bool {
 	if statusCode != http.StatusUnprocessableEntity {
 		return false
 	}
@@ -349,7 +349,8 @@ func isGrokUnknownInputItemTypeError(statusCode int, responseBody []byte) bool {
 		message := strings.ToLower(candidate)
 		inputPath := strings.Contains(message, "input[") || strings.Contains(message, "input.")
 		decoder := strings.Contains(message, "decode") || strings.Contains(message, "deserializ")
-		if inputPath && decoder && strings.Contains(message, "unknown item type") {
+		nullInput := strings.Contains(message, "`input` must be a string or an array of input items, got null")
+		if decoder && (nullInput || (inputPath && strings.Contains(message, "unknown item type"))) {
 			return true
 		}
 	}

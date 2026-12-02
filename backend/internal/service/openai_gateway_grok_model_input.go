@@ -162,8 +162,8 @@ func sanitizeGrokResponsesModelInput(body []byte) ([]byte, error) {
 	}
 	filtered = appendGrokToolOutputImageMessage(filtered, pendingOutputImages)
 
-	if gjson.GetBytes(body, "model").Str == "grok-4.7" {
-		fitGrokTinyVisionInputs(filtered)
+	if model := gjson.GetBytes(body, "model").Str; model == "grok-4.7" || model == "grok-4.6" {
+		fitGrokTinyVisionInputs(filtered, model)
 	}
 
 	encoded, err := json.Marshal(filtered)
