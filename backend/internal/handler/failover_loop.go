@@ -134,6 +134,7 @@ type FailoverState struct {
 	// Native policy and profit exclusions remain ineligible for this request.
 	nonRetryableAccountIDs map[int64]struct{}
 	selectionRetryPending  bool
+	verifiedQuotaFallback  bool
 	// profitVetoCount 本次请求累计的利润否决次数，用于 maxProfitVetoAttempts 上限。
 	profitVetoCount int
 }
@@ -188,6 +189,19 @@ func (s *FailoverState) allExclusionsAreNonRetryable() bool {
 		}
 	}
 	return true
+}
+
+func (s *FailoverState) handleMessagesFailover(ctx context.Context, unscheduler TempUnscheduler, account *service.Account, failure *service.UpstreamFailoverError) FailoverAction {
+	if isUndispatchedQuotaGuard(account.Platform, failure) {
+		s.verifiedQuotaFallback = true
+	} else if s.verifiedQuotaFallback && failure != nil && failure.StatusCode == http.StatusServiceUnavailable &&
+		account.Platform == service.PlatformAnthropic && account.Type == service.AccountTypeAPIKey && account.IsPoolMode() &&
+		!failure.RetryableOnSameAccount && !account.IsPoolModeRetryableStatus(http.StatusServiceUnavailable) {
+		// Exhaustion backoff may discover a different peer. Keep this peer's
+		// 503 exclusion for the request, as its pool policy forbids retrying it.
+		s.nonRetryableAccountIDs[account.ID] = struct{}{}
+	}
+	return s.HandleFailoverError(ctx, unscheduler, account.ID, account.Platform, account.GetPoolModeRetryCount(), failure)
 }
 
 // HandleFailoverError 处理 UpstreamFailoverError，返回下一步动作。
