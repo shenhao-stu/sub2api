@@ -20,6 +20,30 @@ const nativeSessionCapacity = "native_session_capacity"
 const nativeMemoryPressure = "native_memory_pressure"
 const nativeIngressBusy = "Relay capacity is busy; retry later."
 
+// NativePolicyNotReady identifies vm2api's pre-dispatch policy check failure.
+// An ordinary 503 or a message about a previous tool turn has different retry semantics.
+func (e *UpstreamFailoverError) NativePolicyNotReady() bool {
+	if e == nil || e.StatusCode != http.StatusServiceUnavailable || len(e.ResponseBody) >= sessionAdmissionBodyLimit {
+		return false
+	}
+	root, ok := receiptObject(e.ResponseBody)
+	if !ok || !onlyPoolWindowFields(root, "error", "type") {
+		return false
+	}
+	if typ, exists := root["type"]; exists && string(typ) != `"error"` {
+		return false
+	}
+	fields, ok := receiptObject(root["error"])
+	if !ok || !onlyPoolWindowFields(fields, "type", "code", "message", "details") ||
+		string(fields["type"]) != `"upstream_error"` || string(fields["code"]) != `"upstream_error"` ||
+		string(fields["message"]) != `"native_policy_not_ready_no_dispatch"` {
+		return false
+	}
+	details, ok := receiptObject(fields["details"])
+	return ok && onlyPoolWindowFields(details, "upstream_type", "upstream_status") &&
+		string(details["upstream_type"]) == `"api_error"` && string(details["upstream_status"]) == "503"
+}
+
 func admissionResponseStatus(status int) bool {
 	return status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable
 }
