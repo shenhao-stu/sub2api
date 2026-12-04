@@ -33,7 +33,8 @@
   "max_context_window": 872000,
   "input_modalities": [
     "text",
-    "image"
+    "image",
+    "audio"
   ],
   "supports_search_tool": true,
   "supports_image_detail_original": true,
