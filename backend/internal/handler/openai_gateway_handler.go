@@ -82,7 +82,8 @@ func newOpenAIWSUnsupportedModelSwitchError(model string) error {
 }
 
 func shouldReportOpenAIWSProxyAccountFailure(err error) bool {
-	return err != nil && !errors.Is(err, errOpenAIWSUnsupportedModelSwitch) && !service.IsOpenAIWSSessionPreemptedError(err)
+	return err != nil && !errors.Is(err, errOpenAIWSUnsupportedModelSwitch) &&
+		!errors.Is(err, service.ErrResponsesWSBridgeHistoryLimit) && !service.IsOpenAIWSSessionPreemptedError(err)
 }
 
 // openAIWSIngressEndedByClient reports whether a finished ingress WebSocket turn
@@ -491,7 +492,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	} else if changed {
 		body = cappedBody
 	}
-	if normalizedBody, changed := normalizeCodexPageContext(body); changed {
+	if normalizedBody, changed := normalizeCodexUntrustedContext(body); changed {
 		body = normalizedBody
 		reqLog.Info("openai.codex_page_context_normalized",
 			zap.String("normalization", "call_output_to_user_message"),
@@ -1663,7 +1664,7 @@ func (h *OpenAIGatewayHandler) anthropicStreamingAwareError(c *gin.Context, stat
 // handleAnthropicFailoverExhausted maps upstream failover errors to Anthropic format.
 func (h *OpenAIGatewayHandler) handleAnthropicFailoverExhausted(c *gin.Context, failoverErr *service.UpstreamFailoverError, streamStarted bool) {
 	if failoverErr != nil {
-		copyFailoverRetryAfter(c, failoverErr.ResponseHeaders)
+		applyRateLimitRetryAfter(c, failoverErr, h.cfg)
 		if service.WriteConversationGuardError(c, failoverErr.StatusCode, failoverErr.ResponseBody, streamStarted) {
 			return
 		}
@@ -3655,12 +3656,16 @@ func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverE
 		h.handleFailoverExhaustedSimple(c, http.StatusBadGateway, streamStarted)
 		return
 	}
+	if failoverErr.Reason == service.OpenAIAlphaSearchRejectedReason && !streamStarted {
+		h.gatewayService.WriteAlphaSearchResponse(c, failoverErr.StatusCode, failoverErr.ResponseHeaders, failoverErr.ResponseBody)
+		return
+	}
 	if failoverErr.Reason == service.GeminiPaymentRequiredReason {
 		service.SetOpsUpstreamError(c, http.StatusPaymentRequired, service.GeminiPaymentRequiredMessage, "")
 		h.handleStreamingAwareError(c, http.StatusPaymentRequired, "billing_error", service.GeminiPaymentRequiredMessage, streamStarted)
 		return
 	}
-	copyFailoverRetryAfter(c, failoverErr.ResponseHeaders)
+	applyRateLimitRetryAfter(c, failoverErr, h.cfg)
 	if service.WriteConversationGuardError(c, failoverErr.StatusCode, failoverErr.ResponseBody, streamStarted) {
 		return
 	}
@@ -3814,34 +3819,15 @@ func credentialFailoverClientResponse(failoverErr *service.UpstreamFailoverError
 	return http.StatusServiceUnavailable, service.GrokCredentialUnavailableClientMessage
 }
 
-func copyFailoverRetryAfter(c *gin.Context, headers http.Header) {
-	if c == nil || headers == nil {
+// applyRateLimitRetryAfter forwards an upstream rate-limit cooldown hint to the
+// downstream error response. Only explicit upstream 429s qualify: capacity-shed
+// and generic 5xx responses advertise long windows that clients would honor by
+// sleeping through a transient blip (#8560, #8938).
+func applyRateLimitRetryAfter(c *gin.Context, failoverErr *service.UpstreamFailoverError, cfg *config.Config) {
+	if c == nil || failoverErr == nil || failoverErr.IsOpenAICapacityShed() {
 		return
 	}
-	retryAfter := strings.TrimSpace(headers.Get("Retry-After"))
-	if retryAfter == "" || len(retryAfter) > 128 || strings.ContainsAny(retryAfter, "\r\n") || !isSafeRetryAfter(retryAfter) {
-		return
-	}
-	c.Header("Retry-After", retryAfter)
-}
-
-func isSafeRetryAfter(value string) bool {
-	digitsOnly := true
-	for _, char := range value {
-		if char < '0' || char > '9' {
-			digitsOnly = false
-			break
-		}
-	}
-	if digitsOnly {
-		seconds, err := strconv.ParseUint(value, 10, 32)
-		return err == nil && seconds <= uint64((7*24*time.Hour)/time.Second)
-	}
-	retryAt, err := http.ParseTime(value)
-	if err != nil {
-		return false
-	}
-	return !retryAt.After(time.Now().Add(7 * 24 * time.Hour))
+	service.SetUpstreamRateLimitRetryAfter(c, failoverErr.StatusCode, failoverErr.ResponseHeaders, failoverErr.ResponseBody, cfg)
 }
 
 // handleFailoverExhaustedSimple 简化版本，用于没有响应体的情况

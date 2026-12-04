@@ -71,5 +71,6 @@ func (s *OpenAIGatewayService) DiagnoseModelAvailabilityForPlatform(
 		}
 	}
 	diag.RetryAfterSeconds = modelPoolRetryAfter(ctx, supported, requestedModel, time.Now())
+	diag.CooldownHintSeconds = poolCooldownHint(ctx, supported, requestedModel, DownstreamRetryAfterMaxSeconds(s.cfg))
 	return diag
 }

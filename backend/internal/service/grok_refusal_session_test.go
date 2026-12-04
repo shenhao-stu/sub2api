@@ -268,7 +268,7 @@ func TestGrokRefusalWebSocketConsecutiveTurns(t *testing.T) {
 	call := func(n int, input string) (*OpenAIForwardResult, error, []byte) {
 		body := []byte(fmt.Sprintf(`{"type":"response.create","previous_response_id":%q,"input":%q,"model":"grok-4.7"}`, id, input))
 		var frame []byte
-		result, err := s.proxyOpenAIWSHTTPBridgeTurn(c.Request.Context(), c, a, "offline", body, len(body), "grok-4.7", "", "", "", "", n, func(b []byte) error { frame = append([]byte(nil), b...); return nil })
+		result, err := s.proxyOpenAIWSHTTPBridgeTurn(c.Request.Context(), c, a, "offline", body, len(body), "grok-4.7", "", "", "", "", n, nil, func(b []byte) error { frame = append([]byte(nil), b...); return nil })
 		return result, err, frame
 	}
 	r, err, frame := call(1, "synthetic")
@@ -285,7 +285,7 @@ func TestGrokRefusalWebSocketConsecutiveTurns(t *testing.T) {
 	// turn. Retain it only for local admission; never restore it on the wire.
 	SetGrokWSAdmissionParent(c, id)
 	body := []byte(`{"type":"response.create","input":"new input without repeated history","model":"grok-4.7"}`)
-	r, err = s.proxyOpenAIWSHTTPBridgeTurn(c.Request.Context(), c, a, "offline", body, len(body), "grok-4.7", "", "", "", "", 1, func(b []byte) error { frame = b; return nil })
+	r, err = s.proxyOpenAIWSHTTPBridgeTurn(c.Request.Context(), c, a, "offline", body, len(body), "grok-4.7", "", "", "", "", 1, nil, func(b []byte) error { frame = b; return nil })
 	require.Error(t, err)
 	require.Nil(t, r)
 	require.Equal(t, "grok_session_isolated", gjson.GetBytes(frame, "error.type").Str)

@@ -27,6 +27,8 @@ type ModelAvailabilityDiagnosis struct {
 	HasRetiredSubscriptionModel bool
 	// RetryAfterSeconds is positive only when every model-capable candidate has a known active rate limit for this request.
 	RetryAfterSeconds int
+	// CooldownHintSeconds is a bounded client hint. Internal quota waits use the actual reset.
+	CooldownHintSeconds int
 	// HasPausedRoute means an explicit route supports this model for this caller, but is paused.
 	HasPausedRoute bool
 }
@@ -48,7 +50,9 @@ type ModelAvailabilityDiagnoser interface {
 // by persistent configuration and returns whether the requested model is
 // configured to be served by any of them. The dedicated repository query
 // bypasses scheduler snapshots and deliberately ignores transient rate-limit,
-// overload, temporary-unschedulable, expiry, quota, and runtime-block state.
+// overload, temporary-unschedulable, expiry, quota, and runtime-block state when
+// deciding persistent eligibility; those transient cooldowns are instead
+// reported as the earliest recovery time callers can turn into Retry-After.
 //
 // Safe to call on the error path: returns {true,true} on any internal failure
 // or when the inputs preclude meaningful diagnosis (empty model, etc.), so
@@ -134,6 +138,7 @@ func (s *GatewayService) DiagnoseModelAvailabilityExcluding(ctx context.Context,
 		diag.HasPausedRoute = paused
 	}
 	diag.RetryAfterSeconds = modelPoolRetryAfter(ctx, supported, requestedModel, time.Now())
+	diag.CooldownHintSeconds = poolCooldownHint(ctx, supported, requestedModel, DownstreamRetryAfterMaxSeconds(s.cfg))
 	return diag
 }
 

@@ -118,7 +118,7 @@ func TestGrokRequestBodyLimitWSHTTPBridge(t *testing.T) {
 			c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
 			payload := []byte(`{"type":"response.create","model":"grok-4.6","input":"offline fixture"}`)
 			var writes [][]byte
-			result, err := svc.proxyOpenAIWSHTTPBridgeTurn(context.Background(), c, account, "offline-only", payload, len(payload), "grok-4.6", "", "", "", "", turn, func(message []byte) error {
+			result, err := svc.proxyOpenAIWSHTTPBridgeTurn(context.Background(), c, account, "offline-only", payload, len(payload), "grok-4.6", "", "", "", "", turn, nil, func(message []byte) error {
 				writes = append(writes, append([]byte(nil), message...))
 				return nil
 			})

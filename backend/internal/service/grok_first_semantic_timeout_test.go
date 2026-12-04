@@ -351,7 +351,7 @@ func TestGrokSemanticWebSocketTimeoutDoesNotWriteHTTPOrRetry(t *testing.T) {
 			svc := &OpenAIGatewayService{cfg: &config.Config{Gateway: config.GatewayConfig{GrokFirstSemanticTimeoutSeconds: 1200}}, httpUpstream: upstream}
 			payload := []byte(`{"type":"response.create","model":"grok-4.6","input":"test"}`)
 			var messages []string
-			result, err := svc.proxyOpenAIWSHTTPBridgeTurn(context.Background(), c, account, "synthetic", payload, len(payload), "grok-4.6", "", "", "", "", turn, func(p []byte) error { messages = append(messages, string(p)); return nil })
+			result, err := svc.proxyOpenAIWSHTTPBridgeTurn(context.Background(), c, account, "synthetic", payload, len(payload), "grok-4.6", "", "", "", "", turn, nil, func(p []byte) error { messages = append(messages, string(p)); return nil })
 			require.NotNil(t, result)
 			require.Zero(t, result.Usage)
 			var timeout *grokFirstSemanticTimeoutError

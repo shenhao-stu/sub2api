@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/redis/go-redis/v9"
 	"github.com/tidwall/gjson"
@@ -76,8 +77,17 @@ if redis.call('SISMEMBER', KEYS[1], ARGV[1]) == 1 then
     return {0, false}
 end
 local previous = redis.call('GET', KEYS[3])
-redis.call('SET', KEYS[2], ARGV[2])
-redis.call('SET', KEYS[3], ARGV[3])
+-- Compare both projections inside the retirement fence. Preserve SET's
+-- removal of any legacy expiry without rewriting identical persistent values.
+local function update(key, previous_value, next_value)
+    if previous_value ~= next_value then
+        redis.call('SET', key, next_value)
+    elseif redis.call('PTTL', key) >= 0 then
+        redis.call('PERSIST', key)
+    end
+end
+update(KEYS[2], redis.call('GET', KEYS[2]), ARGV[2])
+update(KEYS[3], previous, ARGV[3])
 return {1, previous}
 `)
 
@@ -1253,7 +1263,7 @@ func (c *schedulerCache) mgetChunked(ctx context.Context, keys []string) ([]any,
 }
 
 func buildSchedulerMetadataAccount(account service.Account) service.Account {
-	return service.Account{
+	metadata := service.Account{
 		ID:                      account.ID,
 		Name:                    account.Name,
 		Platform:                account.Platform,
@@ -1282,6 +1292,21 @@ func buildSchedulerMetadataAccount(account service.Account) service.Account {
 		Credentials:             filterSchedulerCredentials(account.Credentials),
 		Extra:                   filterSchedulerExtra(account.Extra),
 	}
+	// Media admission runs on this projection before full-account hydration.
+	// Preserve the live JWT tier precedence without copying tokens to metadata.
+	if account.IsGrokOAuth() {
+		tier := xai.SubscriptionTierFromJWT(account.GetCredential("access_token"))
+		if tier == "" {
+			tier = account.GetCredential("subscription_tier")
+		}
+		if tier != "" {
+			if metadata.Credentials == nil {
+				metadata.Credentials = make(map[string]any)
+			}
+			metadata.Credentials["subscription_tier"] = tier
+		}
+	}
+	return metadata
 }
 
 func filterSchedulerAccountGroups(accountGroups []service.AccountGroup) []service.AccountGroup {
