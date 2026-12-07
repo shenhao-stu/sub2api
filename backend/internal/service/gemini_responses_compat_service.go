@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
@@ -14,39 +15,72 @@ import (
 	"github.com/tidwall/sjson"
 )
 
+type geminiOpenAIProtocol int
+
+const (
+	geminiOpenAIProtocolChatCompletions geminiOpenAIProtocol = iota
+	geminiOpenAIProtocolResponses
+)
+
 type geminiResponsesOutput struct {
-	mapping apicompat.ResponsesClientToolMapping
+	mapping            apicompat.ResponsesClientToolMapping
+	storeResponseState bool
+	resolvedInputItems []json.RawMessage
 }
 
 // Responses uses the same native Gemini request and metering path as Chat.
 // Conversion happens at its protocol boundary, never through an HTTP replay.
 func (s *GeminiMessagesCompatService) ForwardAsResponses(ctx context.Context, c *gin.Context, account *Account, body []byte) (*ForwardResult, error) {
-	chat, output, err := geminiResponsesToChat(body)
+	normalizedBody, normalized, err := normalizeOpenAIResponsesLegacyIngressWithConfig(s.cfg, body)
 	if err != nil {
 		fields := geminiChatInputError("input", err.Error())
 		writeOpenAIErrorFields(c, *fields, false)
 		return nil, err
 	}
+	if normalized {
+		body = normalizedBody
+	}
+
+	resolvedBody, resolvedInputItems, shouldStore, prevID, err := s.resolveGeminiResponsesPreviousHistory(ctx, c, body)
+	if err != nil {
+		if errors.Is(err, ErrGeminiResponsesStateNotFound) {
+			return nil, s.writeGeminiResponsesError(
+				c,
+				http.StatusBadRequest,
+				"invalid_request_error",
+				"previous_response_not_found",
+				"previous_response_id",
+				fmt.Sprintf("Previous response with id %q not found.", prevID),
+			)
+		}
+		if prevID != "" {
+			return nil, s.writeGeminiResponsesError(c, http.StatusServiceUnavailable, "api_error", "server_error", "", "Failed to load previous response state")
+		}
+		fields := geminiChatInputError("input", err.Error())
+		writeOpenAIErrorFields(c, *fields, false)
+		return nil, err
+	}
+
+	chat, output, err := geminiResponsesToChat(resolvedBody)
+	if err != nil {
+		fields := geminiChatInputError("input", err.Error())
+		writeOpenAIErrorFields(c, *fields, false)
+		return nil, err
+	}
+	output.storeResponseState = shouldStore
+	output.resolvedInputItems = resolvedInputItems
 	return s.forwardAsOpenAI(ctx, c, account, chat, output)
 }
 
 func geminiResponsesToChat(body []byte) ([]byte, *geminiResponsesOutput, error) {
-	for _, field := range []string{"previous_response_id", "conversation"} {
-		if value := gjson.GetBytes(body, field); value.Exists() && value.Type != gjson.Null && value.String() != "" {
-			return nil, nil, fmt.Errorf("%s requires stored server history; provide the full input history", field)
-		}
+	if value := gjson.GetBytes(body, "conversation"); value.Exists() && value.Type != gjson.Null && value.String() != "" {
+		return nil, nil, errors.New("conversation requires stored server history; provide the full input history")
 	}
 	if gjson.GetBytes(body, "background").Bool() {
 		return nil, nil, errors.New("background mode is not supported by the Gemini compatibility endpoint")
 	}
-	// These features change request semantics and cannot be silently discarded
-	// by the stateless native Gemini bridge.
-	for _, field := range []string{"store", "parallel_tool_calls"} {
-		value := gjson.GetBytes(body, field)
-		unsupported := (field == "store" && value.Bool()) || (field == "parallel_tool_calls" && value.Exists() && value.Type != gjson.Null && !value.Bool())
-		if unsupported {
-			return nil, nil, fmt.Errorf("%s is not supported by the Gemini compatibility endpoint", field)
-		}
+	if value := gjson.GetBytes(body, "parallel_tool_calls"); value.Exists() && value.Type != gjson.Null && !value.Bool() {
+		return nil, nil, errors.New("parallel_tool_calls is not supported by the Gemini compatibility endpoint")
 	}
 	if value := gjson.GetBytes(body, "service_tier").String(); value != "" && value != "auto" && value != "default" {
 		return nil, nil, errors.New("requested service_tier cannot be guaranteed by the Gemini compatibility endpoint")
@@ -75,7 +109,8 @@ func geminiResponsesToChat(body []byte) ([]byte, *geminiResponsesOutput, error) 
 		return nil, nil, err
 	}
 	for _, tool := range request.Tools {
-		if tool.Type != "function" {
+		tt := strings.TrimSpace(tool.Type)
+		if tt != "function" && !strings.HasPrefix(tt, "web_search") && tt != "google_search" {
 			return nil, nil, fmt.Errorf("tool type %q has no Gemini compatibility mapping", tool.Type)
 		}
 	}
@@ -84,6 +119,12 @@ func geminiResponsesToChat(body []byte) ([]byte, *geminiResponsesOutput, error) 
 	chat, err := apicompat.ResponsesToChatCompletionsRequest(&request)
 	if err != nil {
 		return nil, nil, err
+	}
+	for _, tool := range request.Tools {
+		tt := strings.TrimSpace(tool.Type)
+		if strings.HasPrefix(tt, "web_search") || tt == "google_search" {
+			chat.Tools = append(chat.Tools, apicompat.ChatTool{Type: tt})
+		}
 	}
 	messages, err := geminiResponsesMessages(input)
 	if err != nil {
@@ -170,8 +211,8 @@ func geminiResponsesMessages(raw json.RawMessage) ([]geminiChatMessage, error) {
 			if strings.TrimSpace(stringValue(item["encrypted_content"])) != "" {
 				return nil, fmt.Errorf("input[%d] contains opaque reasoning from another provider; Gemini requires its own thought signature on the original tool call", i)
 			}
-			// Visible reasoning summaries are not instructions. Gemini carries the
-			// actual continuation token on the original tool call's extra_content.
+		case "web_search_call":
+			// Replayed grounding metadata item from previous_response_id state; skip on next turn.
 		default:
 			return nil, fmt.Errorf("input[%d] type %q has no Gemini compatibility mapping", i, kind)
 		}
@@ -223,8 +264,52 @@ func geminiResponsesContent(raw json.RawMessage) (json.RawMessage, error) {
 	return json.Marshal(parts)
 }
 
+func attachGeminiGroundingToResponses(responsesResp *apicompat.ResponsesResponse, native map[string]any) {
+	if responsesResp == nil {
+		return
+	}
+	groundingInfo := extractGeminiGroundingMetadata(native)
+	if groundingInfo == nil {
+		return
+	}
+	var fullText strings.Builder
+	for _, item := range responsesResp.Output {
+		if item.Type != "message" {
+			continue
+		}
+		for _, part := range item.Content {
+			if part.Type == "output_text" && !strings.HasPrefix(part.Text, "![image](data:") {
+				_, _ = fullText.WriteString(part.Text)
+			}
+		}
+	}
+	if annotations := geminiGroundingToResponsesAnnotations(groundingInfo, fullText.String()); len(annotations) > 0 {
+		attached := false
+		for i := range responsesResp.Output {
+			if responsesResp.Output[i].Type != "message" {
+				continue
+			}
+			for j := range responsesResp.Output[i].Content {
+				part := &responsesResp.Output[i].Content[j]
+				if part.Type == "output_text" && !strings.HasPrefix(part.Text, "![image](data:") {
+					part.Annotations = annotations
+					attached = true
+					break
+				}
+			}
+			if attached {
+				break
+			}
+		}
+	}
+	if wsItems := geminiGroundingToResponsesWebSearchItems(groundingInfo); len(wsItems) > 0 {
+		responsesResp.Output = append(wsItems, responsesResp.Output...)
+	}
+}
+
 func (o *geminiResponsesOutput) wire(chat *apicompat.ChatCompletionsResponse, native map[string]any) (json.RawMessage, error) {
 	response := apicompat.ChatCompletionsResponseToResponses(chat, chat.Model, nil, nil, false, nil)
+	attachGeminiGroundingToResponses(response, native)
 	raw, err := json.Marshal(response)
 	if err != nil {
 		return nil, err
@@ -276,4 +361,24 @@ func geminiOpenAIResponseWire(chat *apicompat.ChatCompletionsResponse, native ma
 		return output.wire(chat, native)
 	}
 	return geminiChatResponseWire(chat, native)
+}
+
+func (s *GeminiMessagesCompatService) writeGeminiResponsesError(c *gin.Context, status int, errType, code, param, message string) error {
+	MarkResponseCommitted(c)
+	errBody := gin.H{
+		"type":    errType,
+		"message": message,
+	}
+	if code != "" {
+		errBody["code"] = code
+	} else if errType != "" {
+		errBody["code"] = errType
+	}
+	if param != "" {
+		errBody["param"] = param
+	}
+	c.JSON(status, gin.H{
+		"error": errBody,
+	})
+	return fmt.Errorf("%s", message)
 }

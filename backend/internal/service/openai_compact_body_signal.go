@@ -16,11 +16,28 @@ const openAINativeCompactionV2Key = "openai_native_compaction_v2"
 
 const openAIRemoteCompactionV2Feature = "remote_compaction_v2"
 
+var compactionTriggerToken = []byte("compaction_trigger")
+
 // MarkOpenAINativeCompactionV2 由 handler 在识别出原生 v2 压缩请求时调用。
 func MarkOpenAINativeCompactionV2(c *gin.Context) {
 	if c != nil {
 		c.Set(openAINativeCompactionV2Key, true)
 	}
+}
+
+// normalizeCompactionTriggerInputOrderValidated 在调用方已确认 body 为合法 JSON 对象时
+// 跳过无 compaction_trigger 路径上的重复全量 gjson.ValidBytes 校验。
+func normalizeCompactionTriggerInputOrderValidated(body []byte, validated bool) ([]byte, bool, error) {
+	if len(body) == 0 {
+		return body, false, nil
+	}
+	if validated && !JSONMayEscapePlainASCII(body) && !bytes.Contains(body, compactionTriggerToken) {
+		trimmed := bytes.TrimLeft(body, " \t\r\n")
+		if len(trimmed) > 0 && trimmed[0] == '{' {
+			return body, false, nil
+		}
+	}
+	return NormalizeCompactionTriggerInputOrder(body)
 }
 
 // NormalizeCompactionTriggerInputOrder keeps a single compaction trigger as

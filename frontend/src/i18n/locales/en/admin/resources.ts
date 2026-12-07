@@ -75,7 +75,9 @@ export default {
       dataExportFailed: 'Failed to export data',
       copyProxyUrl: 'Copy Proxy URL',
       urlCopied: 'Proxy URL copied',
-      searchProxies: 'Search proxies...',
+      searchProxies: 'Search proxy name or IP...',
+      selectorAccountCount: '{count} account | {count} accounts',
+      selectorAccountCountTitle: 'Accounts currently using this proxy',
       allProtocols: 'All Protocols',
       allStatus: 'All Status',
       protocols: {

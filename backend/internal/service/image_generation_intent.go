@@ -275,9 +275,10 @@ func openAIRequestBodyHasImageGenerationDeclaration(body []byte) bool {
 	if len(body) == 0 || !gjson.ValidBytes(body) {
 		return false
 	}
-	return openAIJSONToolsContainImageGeneration(gjson.GetBytes(body, "tools")) ||
-		openAIJSONInputContainsImageGenTool(gjson.GetBytes(body, "input")) ||
-		openAIJSONToolChoiceSelectsImageGeneration(gjson.GetBytes(body, "tool_choice"))
+	root := parseRawJSONView(body)
+	return openAIJSONToolsContainImageGeneration(root.Get("tools")) ||
+		openAIJSONInputContainsImageGenTool(root.Get("input")) ||
+		openAIJSONToolChoiceSelectsImageGeneration(root.Get("tool_choice"))
 }
 
 func openAIRequestBodyImageGenerationToolNeedsNormalization(body []byte) bool {
@@ -525,4 +526,8 @@ func openAIJSONString(value gjson.Result) string {
 		return ""
 	}
 	return strings.TrimSpace(value.String())
+}
+
+func IsExplicitImageGenerationIntentValidated(endpoint string, requestedModel string, body []byte) bool {
+	return IsExplicitImageGenerationIntent(endpoint, requestedModel, body)
 }

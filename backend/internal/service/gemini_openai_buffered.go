@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,12 +10,13 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
 
-func (s *GeminiMessagesCompatService) writeOpenAINativeGeminiJSON(c *gin.Context, resp *http.Response, native map[string]any, raw []byte, model string, output *geminiResponsesOutput, meterOverride *geminiOpenAIMeterState) (*ClaudeUsage, error) {
+func (s *GeminiMessagesCompatService) writeOpenAINativeGeminiJSON(ctx context.Context, c *gin.Context, resp *http.Response, native map[string]any, raw []byte, model string, output *geminiResponsesOutput, meterOverride *geminiOpenAIMeterState) (*ClaudeUsage, error) {
 	meter := meterOverride
 	if meter == nil {
 		meter = &geminiOpenAIMeterState{}
@@ -69,6 +71,12 @@ func (s *GeminiMessagesCompatService) writeOpenAINativeGeminiJSON(c *gin.Context
 	if err != nil {
 		return &usage, err
 	}
+	if output != nil && output.storeResponseState {
+		var parsed apicompat.ResponsesResponse
+		if json.Unmarshal(wire, &parsed) == nil && parsed.ID != "" {
+			s.saveGeminiResponsesState(ctx, c, parsed.ID, output.resolvedInputItems, parsed.Output)
+		}
+	}
 	responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	if c.Request.Context().Err() == nil {
 		c.JSON(http.StatusOK, wire)
@@ -96,9 +104,10 @@ func validateGeminiOpenAIFunction(call map[string]any) *openAIClientErrorFields 
 
 // OAuth requires an upstream stream even for buffered callers. Preserve every
 // tool/content part and final meter instead of keeping only the last chunk.
-func (s *GeminiMessagesCompatService) handleOpenAIBufferedStreamFromGemini(c *gin.Context, resp *http.Response, model string, isOAuth bool, output *geminiResponsesOutput) (*ClaudeUsage, error) {
+func (s *GeminiMessagesCompatService) handleOpenAIBufferedStreamFromGemini(ctx context.Context, c *gin.Context, resp *http.Response, model string, isOAuth bool, output *geminiResponsesOutput) (*ClaudeUsage, error) {
 	meter := &geminiOpenAIMeterState{}
 	var parts []any
+	var grounding geminiGroundingAccumulator
 	finish := ""
 	finalMeterSeen := false
 	doneSeen := false
@@ -126,6 +135,7 @@ func (s *GeminiMessagesCompatService) handleOpenAIBufferedStreamFromGemini(c *gi
 		if finish != "" && gjson.GetBytes(raw, "usageMetadata").Exists() && meter.receipt != nil {
 			finalMeterSeen = true
 		}
+		grounding.Observe(native)
 		for _, part := range extractGeminiParts(native) {
 			parts = append(parts, part)
 		}
@@ -160,7 +170,11 @@ func (s *GeminiMessagesCompatService) handleOpenAIBufferedStreamFromGemini(c *gi
 	if !finalMeterSeen {
 		meter.receipt = nil
 	}
-	native := map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"role": "model", "parts": parts}, "finishReason": finish}}}
+	cand := map[string]any{"content": map[string]any{"role": "model", "parts": parts}, "finishReason": finish}
+	if gm := grounding.Raw(); len(gm) > 0 {
+		cand["groundingMetadata"] = gm
+	}
+	native := map[string]any{"candidates": []any{cand}}
 	if failure != nil {
 		native["error"] = map[string]any{"code": failure.StatusCode, "message": failure.Message}
 	}
@@ -168,5 +182,5 @@ func (s *GeminiMessagesCompatService) handleOpenAIBufferedStreamFromGemini(c *gi
 	if marshalErr != nil {
 		return &meter.usage, fmt.Errorf("encode collected Gemini response: %w", marshalErr)
 	}
-	return s.writeOpenAINativeGeminiJSON(c, resp, native, raw, model, output, meter)
+	return s.writeOpenAINativeGeminiJSON(ctx, c, resp, native, raw, model, output, meter)
 }

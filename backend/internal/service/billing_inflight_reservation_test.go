@@ -411,6 +411,10 @@ func (c *inflightSnapshotCacheStub) GetSnapshot(ctx context.Context, bucket Sche
 	out := make([]*Account, 0, len(src))
 	for i := range src {
 		a := src[i]
+		if a.Status == "" {
+			a.Status = StatusActive
+			a.Schedulable = true
+		}
 		out = append(out, &a)
 	}
 	return out, true, nil

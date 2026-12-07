@@ -161,7 +161,9 @@ func (s *OpenAIGatewayService) handleOpenAIUpstreamTransportError(ctx context.Co
 		return err
 	}
 
-	if classifyUpstreamTransportError(err).Persistent {
+	lowerErr := strings.ToLower(err.Error())
+	isProxyAuth := strings.Contains(lowerErr, "authentication failed") || strings.Contains(lowerErr, "proxy authentication required")
+	if classifyUpstreamTransportError(err).Persistent && (isProxyAuth || !account.IsPoolMode()) {
 		s.tempUnscheduleOpenAITransportError(ctx, account, safeErr)
 	}
 

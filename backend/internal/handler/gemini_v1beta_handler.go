@@ -50,6 +50,12 @@ func (h *GatewayHandler) GeminiV1BetaListModels(c *gin.Context) {
 		return
 	}
 
+	listQuery, err := service.ParseGeminiListModelsQuery(c.Query("pageSize"), c.Query("pageToken"))
+	if err != nil {
+		googleError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+
 	// 分组级模型白名单开启时过滤 models[].name（名字形如 models/xxx）。
 	filterGeminiModels := func(models []gemini.Model) []gemini.Model {
 		if (apiKey.Group == nil || !apiKey.Group.ModelAllowlistEnabled()) && (h.cfg == nil || len(h.cfg.Gateway.DisabledModels) == 0) {
@@ -108,7 +114,7 @@ func (h *GatewayHandler) GeminiV1BetaListModels(c *gin.Context) {
 		return
 	}
 
-	res, err := h.geminiCompatService.ForwardListModels(c.Request.Context(), account)
+	res, err := h.geminiCompatService.ForwardListModelsWithQuery(c.Request.Context(), account, listQuery)
 	if err != nil {
 		googleError(c, http.StatusBadGateway, err.Error())
 		return
@@ -117,13 +123,14 @@ func (h *GatewayHandler) GeminiV1BetaListModels(c *gin.Context) {
 		c.JSON(http.StatusOK, gemini.ModelsListResponse{Models: filterGeminiModels(mergeGeminiModelLists(gemini.DefaultModels(), agModels))})
 		return
 	}
-	if res.StatusCode == http.StatusOK && len(agModels) > 0 {
+	// 仅在首页附加混合分组内的 Antigravity 模型，避免后续分页重复追加。
+	if res.StatusCode == http.StatusOK && len(agModels) > 0 && listQuery.PageToken == "" {
 		if merged, ok := appendUpstreamGeminiModels(res.Body, agModels); ok {
 			res.Body = merged
 		}
 	}
 
-	if (apiKey.Group != nil && apiKey.Group.ModelAllowlistEnabled()) || (h.cfg != nil && len(h.cfg.Gateway.DisabledModels) > 0) {
+	if res.StatusCode == http.StatusOK && ((apiKey.Group != nil && apiKey.Group.ModelAllowlistEnabled()) || (h.cfg != nil && len(h.cfg.Gateway.DisabledModels) > 0)) {
 		var allowlist service.GroupModelAllowlist
 		if apiKey.Group != nil {
 			allowlist = apiKey.Group.ModelAllowlist

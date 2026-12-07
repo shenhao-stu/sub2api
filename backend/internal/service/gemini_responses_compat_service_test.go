@@ -66,12 +66,11 @@ func TestGeminiResponsesRejectsUnrepresentableStateWithoutDispatch(t *testing.T)
 	for _, extra := range []string{
 		`"input":"x","previous_response_id":"resp_unknown"`,
 		`"input":"x","background":true`,
-		`"input":"x","store":true`,
 		`"input":"x","parallel_tool_calls":false`,
 		`"input":"x","text":{"format":{"type":"json_schema","schema":{"type":"object"}}}`,
 		`"input":"x","service_tier":"priority"`,
 		`"input":"x","truncation":"auto"`,
-		`"input":"x","tools":[{"type":"web_search"}]`,
+		`"input":"x","tools":[{"type":"code_interpreter"}]`,
 		`"input":[{"role":"user","content":"x"},{"role":"system","content":"later"}]`,
 		`"input":[{"type":"function_call","call_id":"a","name":"f","arguments":"{"}]`,
 		`"input":[{"type":"reasoning","encrypted_content":"opaque"}]`,

@@ -35,12 +35,15 @@ func TestPausedAnthropicRouteDiagnosis(t *testing.T) {
 	require.False(t, check(ctx, "missing", nil))
 	require.False(t, check(ctx, model, map[int64]struct{}{7: {}}))
 	repo.paused.Extra = map[string]any{"affinity_tags": []string{"getoken:134"}}
+	svc.modelAvailabilityDiagCache = modelAvailabilityDiagnosisCache{}
 	require.False(t, check(ctx, model, nil))
 	owner := WithAccountAffinityTags(ctx, []string{"getoken:134"})
 	require.True(t, check(owner, model, nil))
 	repo.paused.AccountGroups[0].GroupID = 31
+	svc.modelAvailabilityDiagCache = modelAvailabilityDiagnosisCache{}
 	require.False(t, check(owner, model, nil))
 	repo.paused.AccountGroups[0].GroupID = group.ID
 	repo.paused.Status = StatusError
+	svc.modelAvailabilityDiagCache = modelAvailabilityDiagnosisCache{}
 	require.False(t, check(owner, model, nil))
 }

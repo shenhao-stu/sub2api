@@ -31,7 +31,20 @@ func rememberOpenCodeInboundBody(c *gin.Context, body []byte) {
 	if c == nil || len(body) == 0 {
 		return
 	}
-	c.Set(openCodeInboundBodyContextKey, body)
+	sessionID := sanitizeSessionID(openCodeSessionIDFromPayload(body))
+	c.Set(openCodeInboundBodyContextKey, openCodeSessionHintBody(sessionID))
+}
+
+func rememberOpenCodeInboundSessionFromView(c *gin.Context, view openAIRequestView) {
+	if c == nil || len(view.body) == 0 {
+		return
+	}
+	raw := view.PromptCacheKey
+	if raw == "" {
+		raw = openCodeSessionIDFromMetadataUserID(view.MetadataUserID)
+	}
+	sessionID := sanitizeSessionID(raw)
+	c.Set(openCodeInboundBodyContextKey, openCodeSessionHintBody(sessionID))
 }
 
 func openCodeInboundBodies(c *gin.Context) [][]byte {

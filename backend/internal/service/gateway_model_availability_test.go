@@ -279,6 +279,8 @@ func TestDiagnoseModelAvailabilityForPlatform_GlobalCooldownWithFilteredSnapshot
 		require.InDelta(t, 60, d.RetryAfterSeconds, 1)
 	}
 	repo.accounts[1].Credentials = map[string]any{"model_mapping": map[string]any{"gemini-4-argon": "ultra/gemini-4-argon-high"}}
+	generic.modelAvailabilityDiagCache = modelAvailabilityDiagnosisCache{}
+	openai.modelAvailabilityDiagCache = modelAvailabilityDiagnosisCache{}
 	for _, svc := range []ModelAvailabilityDiagnoser{generic, openai} {
 		d := svc.DiagnoseModelAvailabilityForPlatform(context.Background(), nil, "gemini-4-argon", PlatformOpenAI)
 		require.True(t, d.HasModelSupport)

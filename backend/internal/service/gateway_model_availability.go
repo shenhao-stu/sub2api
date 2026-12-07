@@ -4,8 +4,6 @@ import (
 	"context"
 	"strings"
 	"time"
-
-	"github.com/Wei-Shaw/sub2api/internal/config"
 )
 
 // ModelAvailabilityDiagnosis describes whether the requested model can be
@@ -77,7 +75,8 @@ func (s *GatewayService) DiagnoseModelAvailabilityExcluding(ctx context.Context,
 		// No model specified — cannot decide model_not_found. Caller falls back to 503.
 		return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}
 	}
-	if strings.TrimSpace(platform) == "" {
+	poolActive := GenericCompositePoolActive(ctx)
+	if !poolActive && strings.TrimSpace(platform) == "" {
 		// Without a platform we cannot scope the lookup; bail out to the
 		// 503 branch rather than make an unscoped scan.
 		return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}
@@ -87,10 +86,21 @@ func (s *GatewayService) DiagnoseModelAvailabilityExcluding(ctx context.Context,
 		return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}
 	}
 
-	useMixed := platform == PlatformAnthropic || platform == PlatformGemini
-	platforms := []string{platform}
-	if useMixed {
-		platforms = append(platforms, PlatformAntigravity)
+	useMixed := false
+	var platforms []string
+	cachePlatform := platform
+	if poolActive {
+		platforms = activeCompositePoolPlatformsForDiagnosis(ctx)
+		if len(platforms) == 0 {
+			return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}
+		}
+		cachePlatform = "pool:" + strings.Join(platforms, ",")
+	} else {
+		useMixed = platform == PlatformAnthropic || platform == PlatformGemini
+		platforms = []string{platform}
+		if useMixed {
+			platforms = append(platforms, PlatformAntigravity)
+		}
 	}
 
 	queryGroupID := groupID
@@ -98,48 +108,71 @@ func (s *GatewayService) DiagnoseModelAvailabilityExcluding(ctx context.Context,
 	if useMixed {
 		// Preserve the generic scheduler's scope rules: an explicit group wins
 		// for mixed scheduling, while group-less simple mode scans all accounts.
-		if groupID == nil && s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
+		if groupID == nil && s.cfg.UsesSharedSimpleModePool() {
 			includeGrouped = true
 		}
-	} else if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
+	} else if s.cfg.UsesSharedSimpleModePool() {
 		queryGroupID = nil
 		includeGrouped = true
 	}
 
-	accounts, err := s.accountRepo.ListModelAvailabilityCandidates(ctx, queryGroupID, platforms, includeGrouped)
-	if err != nil {
-		// Conservative fallback: pretend everything is fine so the caller
-		// returns 503 (we don't want to flip to 404 just because a lookup
-		// hiccup'd).
-		return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}
+	key := modelAvailabilityDiagnosisCacheKey{
+		platform:   cachePlatform,
+		model:      requestedModel,
+		noGroup:    queryGroupID == nil,
+		grouped:    includeGrouped,
+		contextKey: modelAvailabilityDiagnosisContextKey(ctx),
 	}
-
-	accounts = filterAccountsByAffinityVisibility(ctx, accounts)
-	diag := ModelAvailabilityDiagnosis{}
-	var supported []*Account
-	for i := range accounts {
-		if _, skip := excluded[accounts[i].ID]; skip {
-			continue
-		}
-		if useMixed && accounts[i].Platform == PlatformAntigravity && !accounts[i].IsMixedSchedulingEnabled() {
-			continue
-		}
-		diag.HasAccountsInPool = true
-		if s.isModelSupportedByAccountWithContext(ctx, &accounts[i], requestedModel) {
-			diag.HasModelSupport = true
-			supported = append(supported, &accounts[i])
-		}
+	if queryGroupID != nil {
+		key.groupID = *queryGroupID
 	}
-	if !diag.HasModelSupport && platform == PlatformAnthropic && groupID != nil {
-		paused, err := s.hasPausedModelRoute(ctx, *groupID, requestedModel, excluded)
+	loadDiag := func() (ModelAvailabilityDiagnosis, bool) {
+		accounts, err := s.accountRepo.ListModelAvailabilityCandidates(ctx, queryGroupID, platforms, includeGrouped)
 		if err != nil {
-			return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}
+			return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}, false
 		}
-		diag.HasPausedRoute = paused
+		accounts = filterAccountsByAffinityVisibility(ctx, accounts)
+		diag := ModelAvailabilityDiagnosis{}
+		var supported []*Account
+		for i := range accounts {
+			if _, skip := excluded[accounts[i].ID]; skip {
+				continue
+			}
+			if useMixed && accounts[i].Platform == PlatformAntigravity && !accounts[i].IsMixedSchedulingEnabled() {
+				continue
+			}
+			if poolActive && !genericCompositePoolAccountServable(&accounts[i]) {
+				continue
+			}
+			diag.HasAccountsInPool = true
+			isSup := false
+			if poolActive {
+				isSup = s.gatewaySchedulingModelSupported(ctx, &accounts[i], requestedModel)
+			} else {
+				isSup = s.isModelSupportedByAccountWithContext(ctx, &accounts[i], requestedModel)
+			}
+			if isSup {
+				diag.HasModelSupport = true
+				supported = append(supported, &accounts[i])
+			}
+		}
+		if !diag.HasModelSupport && platform == PlatformAnthropic && groupID != nil {
+			paused, err := s.hasPausedModelRoute(ctx, *groupID, requestedModel, excluded)
+			if err != nil {
+				return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}, false
+			}
+			diag.HasPausedRoute = paused
+		}
+		diag.RetryAfterSeconds = modelPoolRetryAfter(ctx, supported, requestedModel, time.Now())
+		diag.CooldownHintSeconds = poolCooldownHint(ctx, supported, requestedModel, DownstreamRetryAfterMaxSeconds(s.cfg))
+		cacheable := diag.HasAccountsInPool && diag.RetryAfterSeconds == 0 && diag.CooldownHintSeconds == 0
+		return diag, cacheable
 	}
-	diag.RetryAfterSeconds = modelPoolRetryAfter(ctx, supported, requestedModel, time.Now())
-	diag.CooldownHintSeconds = poolCooldownHint(ctx, supported, requestedModel, DownstreamRetryAfterMaxSeconds(s.cfg))
-	return diag
+	if excluded != nil {
+		diag, _ := loadDiag()
+		return diag
+	}
+	return s.modelAvailabilityDiagCache.getOrLoad(key, loadDiag)
 }
 
 // Consult explicit routes only on a selection failure. Paused accounts never

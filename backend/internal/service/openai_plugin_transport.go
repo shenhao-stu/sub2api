@@ -18,6 +18,9 @@ func (s *OpenAIGatewayService) doOpenAIUpstream(request *http.Request, proxyURL 
 			return response, err
 		}
 	}
+	if err := applyCodexRequestCompression(request, account); err != nil {
+		return nil, err
+	}
 	return doGrokFirstSemanticUpstream(request, func(request *http.Request) (*http.Response, error) {
 		return s.httpUpstream.Do(request, proxyURL, account.ID, account.Concurrency)
 	})

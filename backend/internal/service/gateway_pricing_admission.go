@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/gin-gonic/gin"
 )
@@ -21,6 +22,9 @@ func (s *GatewayService) RequireForwardPricing(ctx context.Context, c *gin.Conte
 	key := getAPIKeyFromContext(c)
 	if key == nil || strings.TrimSpace(forwarded) == "" {
 		return nil // Internal diagnostics have no customer billing identity.
+	}
+	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple && !simpleModeKeyRateLimitBillingEnabled(s.cfg, key) {
+		return nil // Simple mode records unbilled usage only.
 	}
 	if err := s.requireRequestPricing(ctx, key, account, forwarded); err != nil {
 		MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalModelConfiguration)

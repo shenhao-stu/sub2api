@@ -75,7 +75,7 @@ func TestGrokStreamCommittedOutputNeverReplays429(t *testing.T) {
 				require.False(t, errors.As(run.err, &failoverErr), "committed semantic output cannot be replayed")
 				require.Contains(t, run.firstFlush, tt.event)
 				require.Equal(t, 1, strings.Count(run.recorder.Body.String(), grokStreamConcurrencyMessage))
-				assertGrokStreamUpstreamFailure(t, run.context, "stream_failed")
+				assertGrokStreamUpstreamFailure(t, run.context, openAIStreamFailedAfterOutputKind)
 			})
 		}
 	}
@@ -121,7 +121,7 @@ func TestGrokStreamTerminalPairRecordsOneUpstreamFailure(t *testing.T) {
 	var failoverErr *UpstreamFailoverError
 	require.False(t, errors.As(run.err, &failoverErr))
 	require.Equal(t, 1, strings.Count(run.recorder.Body.String(), grokStreamConcurrencyMessage))
-	assertGrokStreamUpstreamFailure(t, run.context, "stream_failed")
+	assertGrokStreamUpstreamFailure(t, run.context, openAIStreamFailedAfterOutputKind)
 }
 
 func TestGrokStreamLocalReadFailurePreservesExistingPolicy(t *testing.T) {

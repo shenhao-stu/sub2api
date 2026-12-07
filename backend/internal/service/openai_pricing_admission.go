@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
@@ -40,6 +41,9 @@ func (s *OpenAIGatewayService) RequireOpenAIResolvedRequestPricing(ctx context.C
 	if s != nil {
 		if err := RequireEnabledModels(s.cfg, requested, forwarded, model, upstreamModel); err != nil {
 			return err
+		}
+		if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple && !simpleModeKeyRateLimitBillingEnabled(s.cfg, apiKey) {
+			return nil
 		}
 	}
 	if s == nil || s.billingService == nil || apiKey == nil {
@@ -76,6 +80,9 @@ func (s *OpenAIGatewayService) requireOpenAIForwardPricing(ctx context.Context, 
 	if key == nil {
 		// Internal adapters and account diagnostics have no customer billing
 		// identity. Public generation routes always install one in auth middleware.
+		return nil
+	}
+	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple && !simpleModeKeyRateLimitBillingEnabled(s.cfg, key) {
 		return nil
 	}
 	forwarded := strings.TrimSpace(gjson.GetBytes(body, "model").String())
