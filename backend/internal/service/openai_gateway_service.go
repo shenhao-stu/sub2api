@@ -522,6 +522,19 @@ type OpenAIGatewayService struct {
 	// 剥离跨账号回带（openai_codex_turn_state.go）。
 	openaiCodexTurnStateOrigins sync.Map
 	openaiCodexTurnStateWrites  atomic.Uint64
+
+	grokQuotaService         *GrokQuotaService
+	grokBillingRefreshLastAt sync.Map // key: int64(accountID), value: int64(unixNano)
+	grokBillingRefreshWG     sync.WaitGroup
+}
+
+// SetGrokQuotaService wires the proxy-aware Grok billing probe service so 402
+// quota exhaustion with a stale snapshot asynchronously aligns rate_limit_reset_at
+// to xAI's official billing window end.
+func (s *OpenAIGatewayService) SetGrokQuotaService(svc *GrokQuotaService) {
+	if s != nil {
+		s.grokQuotaService = svc
+	}
 }
 
 // NewOpenAIGatewayService creates a new OpenAIGatewayService

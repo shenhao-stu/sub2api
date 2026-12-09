@@ -86,7 +86,7 @@ func grokTextBillingPercent(billing *xai.BillingSummary) *float64 {
 	var percent *float64
 	for _, p := range billing.ProductUsage {
 		switch strings.ToLower(strings.TrimSpace(p.Product)) {
-		case "grokbuild", "grok", "grokchat", "groktext", "grokresponses":
+		case "api", "grokbuild", "grok", "grokchat", "groktext", "grokresponses":
 			if p.UsagePercent != nil && (percent == nil || *p.UsagePercent > *percent) {
 				percent = p.UsagePercent
 			}

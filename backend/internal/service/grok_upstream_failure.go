@@ -581,6 +581,7 @@ func (s *OpenAIGatewayService) applyGrokUpstreamFailureDecision(
 			s.rateLimitGrok(ctx, account, plan.RetryAt)
 			return true
 		}
+		s.scheduleGrokBillingCooldownRefresh(account)
 		low := strings.ToLower(decision.Reason)
 		if strings.Contains(low, "spending") || strings.Contains(low, "credits") || isGrokUsageLimitReachedText(low) {
 			// Spending-limit/credit exhaustion is a billing-window condition. Keep
@@ -620,4 +621,47 @@ func (s *OpenAIGatewayService) applyGrokUpstreamFailureDecision(
 	}
 	s.tempUnscheduleGrok(ctx, account, decision.Cooldown, reason)
 	return true
+}
+
+const (
+	grokBillingRefreshMinInterval = 2 * time.Minute
+	grokBillingRefreshTimeout     = 15 * time.Second
+)
+
+func (s *OpenAIGatewayService) scheduleGrokBillingCooldownRefresh(account *Account) {
+	if s == nil || s.grokQuotaService == nil || account == nil || account.ID <= 0 || !account.IsGrokOAuth() || !account.IsActive() {
+		return
+	}
+	accountID := account.ID
+	nowNano := time.Now().UnixNano()
+	if prev, ok := s.grokBillingRefreshLastAt.Load(accountID); ok {
+		if prevNano, ok := prev.(int64); ok && nowNano-prevNano < int64(grokBillingRefreshMinInterval) {
+			return
+		}
+	}
+	s.grokBillingRefreshLastAt.Store(accountID, nowNano)
+	quotaSvc := s.grokQuotaService
+	s.grokBillingRefreshWG.Add(1)
+	go func() {
+		defer s.grokBillingRefreshWG.Done()
+		bgCtx, cancel := context.WithTimeout(context.Background(), grokBillingRefreshTimeout)
+		defer cancel()
+		probeRes, err := quotaSvc.ProbeBilling(bgCtx, accountID)
+		if err != nil || probeRes == nil || probeRes.Billing == nil {
+			return
+		}
+		cooldownRes, err := quotaSvc.SetQuotaCooldown(bgCtx, accountID, "")
+		if err != nil || cooldownRes == nil || cooldownRes.OfficialResetAt == nil {
+			return
+		}
+		if s.accountRepo != nil {
+			if latest, getErr := s.accountRepo.GetByID(bgCtx, accountID); getErr == nil && latest != nil {
+				runtimeUntil := cooldownRes.RetryAt
+				if latest.TempUnschedulableUntil != nil && latest.TempUnschedulableUntil.After(runtimeUntil) {
+					runtimeUntil = *latest.TempUnschedulableUntil
+				}
+				s.BlockAccountScheduling(latest, runtimeUntil, "429")
+			}
+		}
+	}()
 }

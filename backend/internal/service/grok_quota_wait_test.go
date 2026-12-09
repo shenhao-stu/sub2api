@@ -5,7 +5,11 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -27,9 +31,12 @@ func TestGrokQuotaWaitUsesTextScopeNotImageReset(t *testing.T) {
 		products []xai.BillingProductSummary
 		official bool
 	}{
+		{"api", []xai.BillingProductSummary{{Product: "Api", UsagePercent: floatPtr(100)}}, true},
 		{"build", []xai.BillingProductSummary{{Product: "GrokBuild", UsagePercent: floatPtr(100)}}, true},
 		{"image", []xai.BillingProductSummary{{Product: "GrokImagine", UsagePercent: floatPtr(100)}}, false},
 		{"mixed_only_image_exhausted", []xai.BillingProductSummary{{Product: "GrokBuild", UsagePercent: floatPtr(30)}, {Product: "GrokImagine", UsagePercent: floatPtr(100)}}, false},
+		{"mixed_api_only_image_exhausted", []xai.BillingProductSummary{{Product: "Api", UsagePercent: floatPtr(30)}, {Product: "GrokImagine", UsagePercent: floatPtr(100)}}, false},
+		{"mixed_api_exhausted", []xai.BillingProductSummary{{Product: "Api", UsagePercent: floatPtr(100)}, {Product: "GrokImagine", UsagePercent: floatPtr(20)}}, true},
 		{"mixed_build_exhausted", []xai.BillingProductSummary{{Product: "GrokBuild", UsagePercent: floatPtr(100)}, {Product: "GrokImagine", UsagePercent: floatPtr(20)}}, true},
 		{"unknown_product", []xai.BillingProductSummary{{Product: "FutureUnknown", UsagePercent: floatPtr(100)}}, false},
 		{"legacy_unscoped", nil, true},
@@ -219,6 +226,185 @@ func TestGrokBillingFailureDoesNotUseImageOnlyOrUnverifiedWindow(t *testing.T) {
 			require.True(t, s.applyGrokUpstreamFailureDecision(context.Background(), a, d))
 			require.Zero(t, r.rateLimitedCalls)
 			require.Equal(t, 1, r.tempUnschedCalls)
+		})
+	}
+}
+
+type asyncGrokBillingRepo struct {
+	AccountRepository
+	mu      sync.Mutex
+	account *Account
+}
+
+func cloneAsyncGrokAccount(src *Account) *Account {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if src.Credentials != nil {
+		cp.Credentials = make(map[string]any, len(src.Credentials))
+		for k, v := range src.Credentials {
+			cp.Credentials[k] = v
+		}
+	}
+	if src.Extra != nil {
+		cp.Extra = make(map[string]any, len(src.Extra))
+		for k, v := range src.Extra {
+			cp.Extra[k] = v
+		}
+	}
+	return &cp
+}
+
+func (r *asyncGrokBillingRepo) GetByID(context.Context, int64) (*Account, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return cloneAsyncGrokAccount(r.account), nil
+}
+
+func (r *asyncGrokBillingRepo) UpdateExtra(_ context.Context, _ int64, updates map[string]any) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.account.Extra == nil {
+		r.account.Extra = make(map[string]any)
+	}
+	for k, v := range updates {
+		r.account.Extra[k] = v
+	}
+	return nil
+}
+
+func (r *asyncGrokBillingRepo) SetRateLimited(_ context.Context, _ int64, until time.Time) error {
+	return r.SetRateLimitedIfLater(context.Background(), 0, until)
+}
+
+func (r *asyncGrokBillingRepo) SetRateLimitedIfLater(_ context.Context, _ int64, until time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.account.RateLimitResetAt == nil || until.After(*r.account.RateLimitResetAt) {
+		u := until
+		now := time.Now()
+		r.account.RateLimitResetAt = &u
+		r.account.RateLimitedAt = &now
+	}
+	return nil
+}
+
+func (r *asyncGrokBillingRepo) SetTempUnschedulable(_ context.Context, _ int64, until time.Time, reason string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	u := until
+	r.account.TempUnschedulableUntil = &u
+	r.account.TempUnschedulableReason = reason
+	return nil
+}
+
+type asyncGrokBillingUpstream struct {
+	httpUpstreamRecorder
+	creditsPayload string
+}
+
+func (u *asyncGrokBillingUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	if req.URL.RawQuery == "format=credits" {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(u.creditsPayload)),
+		}, nil
+	}
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader(`{"config":{"monthlyLimit":{"val":30000},"used":{"val":100}}}`)),
+	}, nil
+}
+
+func TestGrokBillingFailureRefreshesStaleSnapshotAndAlignsOfficialReset(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	officialEnd := now.Add(96 * time.Hour)
+	for _, tc := range []struct {
+		name        string
+		product     string
+		errBody     string
+		usagePct    float64
+		wantResetAt time.Time
+	}{
+		{
+			name:        "grok_ultra_api_credits_exhausted",
+			product:     "Api",
+			errBody:     `{"error":"You have run out of credits or need a Grok subscription."}`,
+			usagePct:    100,
+			wantResetAt: officialEnd,
+		},
+		{
+			name:        "grok_heavy_build_balance_exhausted",
+			product:     "GrokBuild",
+			errBody:     `{"error":"Grok Build usage balance exhausted"}`,
+			usagePct:    100,
+			wantResetAt: officialEnd,
+		},
+		{
+			name:     "image_only_exhausted_does_not_extend_to_weekly_end",
+			product:  "GrokImagine",
+			errBody:  `{"error":"You have run out of credits or need a Grok subscription."}`,
+			usagePct: 100,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			staleAccount := &Account{
+				ID:          34039,
+				Platform:    PlatformGrok,
+				Type:        AccountTypeOAuth,
+				Status:      StatusActive,
+				Schedulable: true,
+				Credentials: map[string]any{
+					"access_token":  "token-34039",
+					"refresh_token": "refresh-34039",
+					"expires_at":    now.Add(2 * time.Hour).Format(time.RFC3339),
+				},
+				Extra: map[string]any{
+					grokBillingExtraKey: &xai.BillingSummary{
+						PeriodType:       "weekly",
+						UsagePercent:     floatPtr(9),
+						PeriodStart:      now.Add(-6 * time.Hour).Format(time.RFC3339),
+						PeriodEnd:        officialEnd.Format(time.RFC3339),
+						WeeklyStatusCode: http.StatusOK,
+						WeeklyUpdatedAt:  now.Add(-5 * time.Hour).Format(time.RFC3339),
+						ProductUsage:     []xai.BillingProductSummary{{Product: tc.product, UsagePercent: floatPtr(9)}},
+					},
+				},
+			}
+			repo := &asyncGrokBillingRepo{account: cloneAsyncGrokAccount(staleAccount)}
+			upstream := &asyncGrokBillingUpstream{
+				creditsPayload: fmt.Sprintf(
+					`{"config":{"currentPeriod":{"type":"WEEKLY","start":%q,"end":%q},"creditUsagePercent":%v,"productUsage":[{"product":%q,"usagePercent":%v}]}}`,
+					now.Add(-6*time.Hour).Format(time.RFC3339),
+					officialEnd.Format(time.RFC3339),
+					tc.usagePct,
+					tc.product,
+					tc.usagePct,
+				),
+			}
+			quotaSvc := NewGrokQuotaService(repo, nil, NewGrokTokenProvider(repo, nil), upstream, nil)
+			gw := &OpenAIGatewayService{accountRepo: repo}
+			gw.SetGrokQuotaService(quotaSvc)
+
+			d := classifyGrokUpstreamFailure(http.StatusPaymentRequired, []byte(tc.errBody), "grok-4.7")
+			require.Equal(t, GrokFailureBilling, d.Class)
+			require.True(t, gw.applyGrokUpstreamFailureDecision(context.Background(), cloneAsyncGrokAccount(staleAccount), d))
+			gw.grokBillingRefreshWG.Wait()
+
+			latest, err := repo.GetByID(context.Background(), staleAccount.ID)
+			require.NoError(t, err)
+			require.True(t, latest.Schedulable, "manual schedulable switch must stay true")
+			if !tc.wantResetAt.IsZero() {
+				require.NotNil(t, latest.RateLimitResetAt)
+				require.Equal(t, tc.wantResetAt, *latest.RateLimitResetAt)
+				require.True(t, gw.isOpenAIAccountRuntimeBlocked(latest))
+			} else {
+				require.NotNil(t, latest.RateLimitResetAt)
+				require.Less(t, latest.RateLimitResetAt.Sub(now), time.Hour)
+			}
 		})
 	}
 }
