@@ -29,7 +29,11 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	if err := s.requireOpenAIForwardPricing(ctx, c, account, body, ""); err != nil {
 		return nil, err
 	}
-	beginUpstreamResponseModelObservation(c)
+	observerForMeter := beginUpstreamResponseModelObservation(c)
+	if meter := newCodexMeterObservation(account); meter != nil {
+		observerForMeter.meter = meter
+		defer meter.finish(ctx, observerForMeter, body)
+	}
 	ClearActualOpenAIUpstreamEndpoint(c)
 	if shouldForwardOpenAIResponsesViaRawChatCompletions(account) {
 		SetActualOpenAIUpstreamEndpoint(c, "/v1/chat/completions")
