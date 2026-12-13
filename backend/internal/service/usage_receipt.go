@@ -16,7 +16,9 @@ import (
 // A missing record is unknown; it must never be converted into a zero-usage bill.
 type UsageReceipt struct {
 	// Only authenticated v4 ledger reads may attest to an actual Fast surcharge.
-	FastCharged           bool      `json:"-"`
+	FastCharged bool `json:"-"`
+	// This is a policy hint for an unpriced external tier, never evidence of a debit.
+	UseReturnedTier       bool      `json:"-"`
 	ReasoningTokens       int       `json:"reasoning_tokens"`
 	TerminalState         string    `json:"terminal_state,omitempty"`
 	HTTPStatus            int       `json:"http_status,omitempty"`

@@ -4,16 +4,36 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strconv"
+	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
+
+// Optional build configuration, comma-separated group/account pairs. No
+// account identifier or cost is returned to the receipt consumer. Empty by
+// default. Remove a route here when its supplier provides settlement evidence.
+var unpricedCodexRoutes string
+
+func useReturnedTier(group, account int64) bool {
+	if group <= 0 || account <= 0 || unpricedCodexRoutes == "" {
+		return false
+	}
+	pair := strconv.FormatInt(group, 10) + "/" + strconv.FormatInt(account, 10)
+	for _, tag := range strings.Split(unpricedCodexRoutes, ",") {
+		if tag == pair {
+			return true
+		}
+	}
+	return false
+}
 
 // The usage row and the billing transaction are written separately. Require both
 // for this exact key and server-generated request id. A zero-cost estimate, an
 // absent row, or a pending wire receipt alone cannot close a reservation.
 func (r *usageLogRepository) GetResponsesLedgerReceipt(ctx context.Context, key int64, id string) (*service.UsageReceipt, error) {
 	const query = `SELECT u.model, u.input_tokens, u.output_tokens, u.cache_read_tokens,
-     COALESCE(u.service_tier,''),u.created_at,u.inbound_endpoint,COALESCE(u.billing_tier,'')
+     COALESCE(u.service_tier,''),u.created_at,u.inbound_endpoint,COALESCE(u.billing_tier,''),COALESCE(u.group_id,0),COALESCE(u.account_id,0)
  FROM usage_logs u WHERE u.api_key_id=$1 AND u.request_id='client:'||$2
  AND NOT EXISTS (SELECT 1 FROM usage_logs other WHERE other.api_key_id=u.api_key_id AND other.request_id=u.request_id AND other.id<>u.id)
  AND u.model ~ '^gpt-[0-9]+([.][0-9]+)?-(sol|astra|terra|luna)$' AND u.requested_model=u.model AND u.upstream_model=u.model
@@ -34,7 +54,8 @@ func (r *usageLogRepository) GetResponsesLedgerReceipt(ctx context.Context, key 
  AND NOT EXISTS (SELECT 1 FROM provider_usage_receipts p WHERE p.api_key_id=u.api_key_id AND p.request_id=$2::text::uuid)`
 	receipt := service.UsageReceipt{Version: 4, Object: "sub2api.usage_receipt", Source: service.ChatLedgerReceiptSource, RequestID: id, BillingMode: "token", TerminalState: "ledger_committed"}
 	var priceTier string
-	err := scanSingleRow(ctx, r.sql, query, []any{key, id}, &receipt.Model, &receipt.InputTokens, &receipt.OutputTokens, &receipt.CacheReadTokens, &receipt.ServiceTier, &receipt.RecordedAt, &receipt.InboundEndpoint, &priceTier)
+	var group, account int64
+	err := scanSingleRow(ctx, r.sql, query, []any{key, id}, &receipt.Model, &receipt.InputTokens, &receipt.OutputTokens, &receipt.CacheReadTokens, &receipt.ServiceTier, &receipt.RecordedAt, &receipt.InboundEndpoint, &priceTier, &group, &account)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, service.ErrUsageLogNotFound
 	}
@@ -45,5 +66,8 @@ func (r *usageLogRepository) GetResponsesLedgerReceipt(ctx context.Context, key 
 		receipt.ServiceTier = "priority"
 	}
 	receipt.FastCharged = priceTier == service.CodexFastChargedTier && receipt.ServiceTier == "priority" && (receipt.InputTokens > 0 || receipt.OutputTokens > 0 || receipt.CacheReadTokens > 0)
+	// Only a positive, committed, identity-bound token meter can inherit
+	// the serving tier. The forwarding service still requires a terminal tier.
+	receipt.UseReturnedTier = !receipt.FastCharged && useReturnedTier(group, account) && (receipt.InputTokens > 0 || receipt.OutputTokens > 0 || receipt.CacheReadTokens > 0)
 	return &receipt, nil
 }

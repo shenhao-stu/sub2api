@@ -58,5 +58,8 @@ func (h *GatewayHandler) KeyUsageReceipt(c *gin.Context) {
 	if receipt != nil && receipt.Version == 4 && receipt.FastCharged {
 		c.Header("X-Sub2API-Fast-Charged", "1")
 	}
+	if receipt != nil && receipt.Version == 4 && receipt.UseReturnedTier && !receipt.FastCharged {
+		c.Header("X-Sub2API-Unpriced-Tier", "use-returned")
+	}
 	c.JSON(http.StatusOK, receipt)
 }
