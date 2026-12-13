@@ -55,5 +55,8 @@ func (h *GatewayHandler) KeyUsageReceipt(c *gin.Context) {
 		h.errorResponse(c, http.StatusServiceUnavailable, "api_error", "Usage receipt is unavailable")
 		return
 	}
+	if receipt != nil && receipt.Version == 4 && receipt.FastCharged {
+		c.Header("X-Sub2API-Fast-Charged", "1")
+	}
 	c.JSON(http.StatusOK, receipt)
 }

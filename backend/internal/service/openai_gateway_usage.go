@@ -7,7 +7,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -146,6 +148,18 @@ func openAIUsagePricingAt(input *OpenAIRecordUsageInput) time.Time {
 		return input.PricingAt
 	}
 	return timezone.Now()
+}
+
+// Persist a positive price comparison, independent of the selected service tier.
+// The receipt reader also requires a committed debit for this exact request.
+var codexFastReceiptModel = regexp.MustCompile(`^gpt-[0-9]+([.][0-9]+)?-(sol|astra|terra|luna)$`)
+
+const CodexFastChargedTier = "codex_fast_charged"
+
+func codexSurchargeApplied(fast, standard *CostBreakdown) bool {
+	// Compare at the precision of usage_logs.actual_cost.
+	return fast != nil && standard != nil && standard.ActualCost > 0 &&
+		math.Round(fast.ActualCost*1e10) > math.Round(standard.ActualCost*1e10)
 }
 
 func groupBillsOpenAIFastAtStandard(apiKey *APIKey, account *Account, serviceTier string) bool {
@@ -436,7 +450,11 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	// Free Fast changes only the customer charge. Keep priority TotalCost and
 	// service_tier for upstream accounting, but evaluate ActualCost once more at
 	// the Standard tier using the same channel, peak, and long-context policy.
-	if groupBillsOpenAIFastAtStandard(apiKey, billingAccount, serviceTier) {
+	freeFast := groupBillsOpenAIFastAtStandard(apiKey, billingAccount, serviceTier)
+	tier := normalizeBillingServiceTier(serviceTier)
+	checkFast := (tier == "priority" || tier == "fast") && codexFastReceiptModel.MatchString(result.Model) && result.ImageCount == 0 && result.WebSearchCalls == 0 && result.AudioUsage == nil
+	fastCharged := false
+	if freeFast || checkFast {
 		standardCost, standardErr := s.calculateOpenAIRecordUsageCost(
 			ctx,
 			result,
@@ -452,11 +470,16 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 			modelLongContextExempt,
 			pricingAt,
 		)
-		if standardErr != nil {
-			return standardErr
-		}
-		if cost != nil && standardCost != nil {
-			cost.ActualCost = standardCost.ActualCost
+		if freeFast {
+			if standardErr != nil {
+				return standardErr
+			}
+			if cost != nil && standardCost != nil {
+				cost.ActualCost = standardCost.ActualCost
+			}
+		} else if standardErr == nil {
+			// Failure of this optional comparison must not block the original debit.
+			fastCharged = codexSurchargeApplied(cost, standardCost)
 		}
 	}
 
@@ -598,6 +621,10 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	} else {
 		billingMode := string(BillingModeToken)
 		usageLog.BillingMode = &billingMode
+	}
+	if fastCharged && usageLog.BillingTier == nil && optionalStringValue(usageLog.BillingMode) == "token" {
+		stamp := CodexFastChargedTier
+		usageLog.BillingTier = &stamp
 	}
 	// 添加 UserAgent
 	if input.UserAgent != "" {
