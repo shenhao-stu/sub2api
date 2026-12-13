@@ -93,7 +93,11 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		}
 	}
 	rememberOpenCodeInboundBody(c, body)
-	beginUpstreamResponseModelObservation(c)
+	observerForMeter := beginUpstreamResponseModelObservation(c)
+	if meter := newCodexMeterObservation(account); meter != nil {
+		observerForMeter.meter = meter
+		defer meter.finish(ctx, observerForMeter, body)
+	}
 	ClearActualOpenAIUpstreamEndpoint(c)
 	if shouldForwardOpenAIResponsesViaRawChatCompletions(account) {
 		SetActualOpenAIUpstreamEndpoint(c, "/v1/chat/completions")
