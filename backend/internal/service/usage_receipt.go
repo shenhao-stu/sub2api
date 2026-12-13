@@ -15,6 +15,8 @@ import (
 // It deliberately contains no account identity, credentials, prompts, or prices.
 // A missing record is unknown; it must never be converted into a zero-usage bill.
 type UsageReceipt struct {
+	// Only authenticated v4 ledger reads may attest to an actual Fast surcharge.
+	FastCharged           bool      `json:"-"`
 	ReasoningTokens       int       `json:"reasoning_tokens"`
 	TerminalState         string    `json:"terminal_state,omitempty"`
 	HTTPStatus            int       `json:"http_status,omitempty"`

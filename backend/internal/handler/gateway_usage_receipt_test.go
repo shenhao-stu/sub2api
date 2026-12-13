@@ -116,3 +116,24 @@ func TestKeyUsageReceiptPendingIsAcceptedWithoutMeter(t *testing.T) {
 		t.Fatal("pending receipt exposed a meter or credential")
 	}
 }
+
+func (r *receiptRepository) GetResponsesLedgerReceipt(ctx context.Context, key int64, id string) (*service.UsageReceipt, error) {
+	return r.GetUsageReceipt(ctx, key, id)
+}
+
+func TestKeyUsageReceiptFastStampOnlyOnV4(t *testing.T) {
+	const id = "2c4e888b-836b-4992-9ff1-dc1699488902"
+	for _, stamp := range []bool{true, false} {
+		repo := &receiptRepository{result: &service.UsageReceipt{Version: 4, FastCharged: stamp}}
+		h := &GatewayHandler{usageService: service.NewUsageService(repo, nil, nil, nil)}
+		c, w := newKeyBillingContext(&service.APIKey{ID: 11})
+		c.Request = httptest.NewRequest(http.MethodGet, "/v1/sub2api/usage/"+id, nil)
+		c.Request.Header.Set("X-Sub2API-Receipt-Version", "4")
+		c.Request.Header.Set("X-Sub2API-Fast-Charged", "1")
+		c.Params = gin.Params{{Key: "request_id", Value: id}}
+		h.KeyUsageReceipt(c)
+		if w.Code != 200 || repo.key != 11 || repo.id != id || (w.Header().Get("X-Sub2API-Fast-Charged") == "1") != stamp || strings.Contains(w.Body.String(), "FastCharged") {
+			t.Fatal("unexpected surcharge proof")
+		}
+	}
+}

@@ -3190,6 +3190,7 @@ func TestOpenAIGatewayServiceRecordUsage_FreeOpenAIFastChargesStandard(t *testin
 
 	standardTotal := float64(tokens.InputTokens)*inputPrice + float64(tokens.OutputTokens)*outputPrice
 	require.InDelta(t, standardTotal*fastMultiplier, usageRepo.lastLog.TotalCost, 1e-10)
+	require.Nil(t, usageRepo.lastLog.BillingTier)
 	require.InDelta(t, standardTotal*0.5, usageRepo.lastLog.ActualCost, 1e-10)
 }
 
@@ -3439,4 +3440,31 @@ func TestOpenAIGatewayServiceRecordUsage_APIKeyCodexRelayOptInPreservesFreeOpenA
 		require.NoError(t, calcErr)
 		require.InDelta(t, flexCost.TotalCost, usageRepo.lastLog.TotalCost, 1e-10)
 	})
+}
+
+func TestCodexFastChargedOnlyWhenPriceIncreases(t *testing.T) {
+	for _, tc := range []struct {
+		mult       float64
+		free, want bool
+	}{{2, false, true}, {2, true, false}, {1, false, false}, {0.5, false, false}} {
+		usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+		svc := newOpenAIRecordUsageServiceForTest(usageRepo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+		svc.resolver = NewModelPricingResolver(nil, svc.billingService)
+		groupID := int64(77)
+		tier := "priority"
+		price := 0.001
+		apiKey := &APIKey{ID: 1020, GroupID: &groupID, Group: &Group{ID: groupID, Platform: PlatformOpenAI, Status: StatusActive, Hydrated: true, RateMultiplier: 0.5, FreeOpenAIFast: tc.free,
+			ModelPricing: []ChannelModelPricing{{Models: []string{"gpt-5.6-sol"}, BillingMode: BillingModeToken, InputPrice: &price, OutputPrice: &price, FastMultiplier: &tc.mult}}}}
+		err := svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+			Result: &OpenAIForwardResult{RequestID: "price-comparison", ServiceTier: &tier, UpstreamResponseServiceTier: "priority", Usage: OpenAIUsage{InputTokens: 100, OutputTokens: 50}, Model: "gpt-5.6-sol", Duration: time.Second},
+			APIKey: apiKey, User: &User{ID: 2020}, Account: &Account{ID: 3020, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}})
+		require.NoError(t, err)
+		require.NotNil(t, usageRepo.lastLog)
+		require.Equal(t, tc.want, optionalStringValue(usageRepo.lastLog.BillingTier) == CodexFastChargedTier, "%+v", tc)
+		expected := 0.075
+		if !tc.free {
+			expected *= tc.mult
+		}
+		require.InDelta(t, expected, usageRepo.lastLog.ActualCost, 1e-10)
+	}
 }

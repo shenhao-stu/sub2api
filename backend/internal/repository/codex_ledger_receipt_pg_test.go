@@ -38,7 +38,7 @@ func TestCodexCommittedUsageOnly(t *testing.T) {
  CREATE TEMP TABLE usage_logs AS SELECT 1 id,12 api_key_id,23 group_id,34 account_id,'client:` + id + `'::text request_id,'gpt-6.2-sol'::text model,'gpt-6.2-sol'::text requested_model,'gpt-6.2-sol'::text upstream_model,
  '/v1/chat/completions'::text inbound_endpoint,'/v1/responses'::text upstream_endpoint,'token'::text billing_mode,false openai_ws_mode,
  0 cache_creation_tokens,0 cache_creation_5m_tokens,0 cache_creation_1h_tokens,0 cache_creation_30m_tokens,0 cache_creation_12h_tokens,0 image_input_tokens,0 image_output_tokens,0 image_count,0 video_count,
- 0 input_tokens,0 output_tokens,0 cache_read_tokens,0 input_cost,0 output_cost,0 cache_read_cost,0 cache_creation_cost,0 actual_cost,0 total_cost,NULL::text service_tier,now() created_at;
+ 0 input_tokens,0 output_tokens,0 cache_read_tokens,0 input_cost,0 output_cost,0 cache_read_cost,0 cache_creation_cost,0 actual_cost,0 total_cost,NULL::text service_tier,NULL::text billing_tier,now() created_at;
  CREATE TEMP TABLE usage_billing_dedup(api_key_id int,request_id text);
  CREATE TEMP TABLE usage_billing_dedup_archive(LIKE usage_billing_dedup);
  CREATE TEMP TABLE provider_usage_receipts(api_key_id int,request_id uuid);
@@ -63,6 +63,16 @@ func TestCodexCommittedUsageOnly(t *testing.T) {
 	exec("INSERT INTO ops_error_logs SELECT substr(request_id,8),api_key_id,group_id,account_id,model,400 FROM usage_logs")
 	check(12, 0)
 	check(13, -1)
+	checkFast := func(want bool) {
+		t.Helper()
+		r, err := repo.GetResponsesLedgerReceipt(context.Background(), 12, id)
+		if err != nil || r == nil || r.FastCharged != want {
+			t.Fatalf("Fast evidence: %+v %v", r, err)
+		}
+	}
+	exec("UPDATE usage_logs SET service_tier='priority',billing_tier='codex_fast_charged'")
+	checkFast(false)
+	exec("UPDATE usage_logs SET billing_tier=NULL")
 	exec("UPDATE ops_error_logs SET status_code=502")
 	check(12, 0)
 	exec("UPDATE usage_logs SET output_tokens=8")
@@ -71,6 +81,11 @@ func TestCodexCommittedUsageOnly(t *testing.T) {
 	check(12, 8)
 	exec("INSERT INTO usage_billing_dedup_archive SELECT * FROM usage_billing_dedup; DELETE FROM usage_billing_dedup")
 	check(12, 8)
+	checkFast(false)
+	exec("UPDATE usage_logs SET billing_tier='codex_fast_charged'")
+	checkFast(true)
+	exec("UPDATE usage_logs SET service_tier='default'")
+	checkFast(false)
 	exec("UPDATE usage_logs SET upstream_model='other'")
 	check(12, -1)
 	exec("UPDATE usage_logs SET upstream_model=model; INSERT INTO usage_logs SELECT * FROM usage_logs; UPDATE usage_logs SET id=2 WHERE ctid=(SELECT max(ctid) FROM usage_logs)")
