@@ -63,6 +63,17 @@ func TestCodexCommittedUsageOnly(t *testing.T) {
 	exec("INSERT INTO ops_error_logs SELECT substr(request_id,8),api_key_id,group_id,account_id,model,400 FROM usage_logs")
 	check(12, 0)
 	check(13, -1)
+	old := unpricedCodexRoutes
+	t.Cleanup(func() { unpricedCodexRoutes = old })
+	unpricedCodexRoutes = "23/34,24/34"
+	policy := func(want bool) {
+		t.Helper()
+		r, err := repo.GetResponsesLedgerReceipt(t.Context(), 12, id)
+		if err != nil || r == nil || r.UseReturnedTier != want {
+			t.Fatalf("policy mismatch: %+v %v", r, err)
+		}
+	}
+	policy(false)
 	checkFast := func(want bool) {
 		t.Helper()
 		r, err := repo.GetResponsesLedgerReceipt(context.Background(), 12, id)
@@ -79,11 +90,20 @@ func TestCodexCommittedUsageOnly(t *testing.T) {
 	check(12, -1)
 	exec("UPDATE usage_logs SET actual_cost=1,total_cost=1,output_cost=1")
 	check(12, 8)
+	policy(true)
+	exec("UPDATE usage_logs SET service_tier=NULL")
+	policy(true)
+	exec("UPDATE usage_logs SET account_id=340")
+	policy(false)
+	exec("UPDATE usage_logs SET group_id=22,account_id=34")
+	policy(false)
+	exec("UPDATE usage_logs SET group_id=23,service_tier='priority'")
 	exec("INSERT INTO usage_billing_dedup_archive SELECT * FROM usage_billing_dedup; DELETE FROM usage_billing_dedup")
 	check(12, 8)
 	checkFast(false)
 	exec("UPDATE usage_logs SET billing_tier='codex_fast_charged'")
 	checkFast(true)
+	policy(false)
 	exec("UPDATE usage_logs SET service_tier='default'")
 	checkFast(false)
 	exec("UPDATE usage_logs SET upstream_model='other'")
