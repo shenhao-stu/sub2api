@@ -627,6 +627,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		incomplete = scanErr != nil || !terminal.sawDone
 	}
 	if !clientAborted && incomplete {
+		coolGrokTextStandby(account, upstreamModel)
 		cause := scanErr
 		if cause == nil {
 			cause = ErrOpenAIUpstreamStreamTruncated

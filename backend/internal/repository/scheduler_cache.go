@@ -1485,6 +1485,7 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
 		"model_rate_limits",
 		service.UpstreamBillingProbeExtraKey,
 		service.GrokMediaEligibleExtraKey,
+		service.GrokTextStandbyMaxRateKey,
 		"grok_billing_snapshot",
 		"grok_usage_snapshot",
 	}
