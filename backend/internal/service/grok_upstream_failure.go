@@ -404,6 +404,11 @@ func grokRetryableOnSameAccount(account *Account, statusCode int, responseBody [
 	if account == nil || !account.IsGrok() {
 		return false
 	}
+	// A pooled supplier can already have attempted another backend. Do not
+	// retry this metered key again on a capacity rejection.
+	if account.grokTextStandby() {
+		return false
+	}
 	decision := classifyGrokUpstreamFailure(statusCode, responseBody, "")
 	switch decision.Class {
 	case GrokFailureFreeUsage, GrokFailureBilling, GrokFailureCompatibility:
@@ -592,6 +597,7 @@ func (s *OpenAIGatewayService) applyGrokUpstreamFailureDecision(
 		// Keep the historical 402/payment reason for ops UI + regression tests.
 		reason = "grok payment required"
 	case GrokFailureEmptyUpstream, GrokFailureServer:
+		coolGrokTextStandby(account, decision.Model)
 		transient := s.recordOpenAIAccountModelTransientFailure(account, decision.Model, time.Now())
 		if transient.FailureStreak > 0 {
 			slog.Warn("grok_model_transient_state", "account_id", account.ID,

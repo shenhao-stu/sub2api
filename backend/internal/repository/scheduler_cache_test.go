@@ -222,3 +222,10 @@ func TestSchedulerMetadataAccountDropsInvalidUpstreamBillingProbe(t *testing.T) 
 		require.NotContains(t, metadata.Extra, service.UpstreamBillingProbeExtraKey)
 	}
 }
+
+func TestGrokTextStandbyProjection(t *testing.T) {
+	a := service.Account{Platform: service.PlatformGrok, Type: service.AccountTypeAPIKey, Extra: map[string]any{service.GrokTextStandbyMaxRateKey: 0.14, "unrelated": "hidden"}}
+	projected := buildSchedulerMetadataAccount(a)
+	require.Equal(t, 0.14, projected.Extra[service.GrokTextStandbyMaxRateKey])
+	require.NotContains(t, projected.Extra, "unrelated")
+}

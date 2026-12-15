@@ -480,6 +480,9 @@ func openAICompatibleAccountEligibilityFailureReasonBeforeProfit(ctx context.Con
 	if account == nil {
 		return "account_nil"
 	}
+	if account.grokTextStandby() && !grokStandbyRateAllowed(account, time.Now()) {
+		return "grok_standby_rate_unverified_or_above_cap"
+	}
 	if !nanoSchedulerEligible(ctx, account) {
 		return "private_image_adapter"
 	}

@@ -51,6 +51,14 @@ func normalizeGrokMediaEligibilityUpdateExtra(account *Account, input *UpdateAcc
 	} else {
 		normalized = shallowCopyMap(normalized)
 	}
+	// Unrelated admin forms may omit the standby guard. Only explicit null removes it.
+	if value, present := input.Extra[GrokTextStandbyMaxRateKey]; present {
+		if value == nil {
+			delete(normalized, GrokTextStandbyMaxRateKey)
+		}
+	} else if current, ok := account.Extra[GrokTextStandbyMaxRateKey]; ok {
+		normalized[GrokTextStandbyMaxRateKey] = current
+	}
 	raw, provided := input.Extra[GrokMediaEligibleExtraKey]
 	if provided {
 		if raw == nil {
