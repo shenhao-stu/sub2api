@@ -270,7 +270,7 @@ func (s *OpenAIGatewayService) shouldFailoverUpstreamError(statusCode int) bool 
 }
 
 func (s *OpenAIGatewayService) shouldFailoverOpenAIUpstreamResponse(account *Account, statusCode int, upstreamMsg string, upstreamBody []byte) bool {
-	if isOpenAIClientRestriction(statusCode, upstreamBody) {
+	if isOpenAIClientRestriction(statusCode, upstreamBody) || isContentRefusal(statusCode, upstreamBody) {
 		return false
 	}
 	if statusCode == http.StatusConflict && isConversationGuardError(statusCode, upstreamBody) {
@@ -623,6 +623,9 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		writeGrokContentPolicyError(c, clientMsg)
 		return nil, grokRefusalForwardError(c, fmt.Errorf("grok content policy rejection: %s", clientMsg))
 	}
+	if isContentRefusal(resp.StatusCode, body) {
+		return nil, s.handleOpenAIContentRefusal(c, account, resp, body, false)
+	}
 
 	upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(body))
 	upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
@@ -895,6 +898,9 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 		setOpsUpstreamError(c, resp.StatusCode, clientMsg, truncateString(string(body), 2048))
 		writeGrokContentPolicyError(c, clientMsg)
 		return nil, grokRefusalForwardError(c, fmt.Errorf("grok content policy rejection: %s", clientMsg))
+	}
+	if isContentRefusal(resp.StatusCode, body) {
+		return nil, s.handleOpenAIContentRefusal(c, account, resp, body, false)
 	}
 
 	upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(body))

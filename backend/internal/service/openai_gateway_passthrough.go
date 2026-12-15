@@ -785,7 +785,7 @@ func stripOpenAILegacyResponsesBeta(headers http.Header) {
 }
 
 func shouldFailoverOpenAIPassthroughResponse(account *Account, statusCode int, responseBody []byte) bool {
-	if isOpenAIClientRestriction(statusCode, responseBody) {
+	if isOpenAIClientRestriction(statusCode, responseBody) || isContentRefusal(statusCode, responseBody) {
 		return false
 	}
 	if statusCode == http.StatusConflict && isConversationGuardError(statusCode, responseBody) {
@@ -1124,6 +1124,9 @@ func (s *OpenAIGatewayService) handleErrorResponsePassthrough(
 		recordOpenAIClientRestriction(c, account, resp.Header)
 		writeOpenAIClientRestriction(c)
 		return fmt.Errorf("upstream request rejected: client_not_allowed")
+	}
+	if isContentRefusal(resp.StatusCode, body) {
+		return s.handleOpenAIContentRefusal(c, account, resp, body, true)
 	}
 
 	// cyber_policy 仍按原始 body 打内部标记，供 handler 事后写风控/邮件；面向客户端的
