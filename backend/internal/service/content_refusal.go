@@ -132,3 +132,60 @@ func (s *GatewayService) handleRequestRejectionBody(c *gin.Context, account *Acc
 	}
 	return result, fmt.Errorf("upstream request rejection: %s", fields.Message)
 }
+
+// handleOpenAIContentRefusal mirrors handleRequestRejectionBody for OpenAI
+// gateway paths (Responses, Passthrough, Chat Completions, Messages compat):
+// structured 403 policy refusals (e.g. code=policy_blocked / 请求被协议拦截)
+// are returned directly to the caller as 403 without failing over or cooling
+// down the selected account.
+func (s *OpenAIGatewayService) handleOpenAIContentRefusal(
+	c *gin.Context,
+	account *Account,
+	resp *http.Response,
+	body []byte,
+	passthrough bool,
+) error {
+	fields := boundedOpenAIClientError(body, http.StatusForbidden)
+	detail := ""
+	if s != nil && s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
+		limit := s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes
+		if limit <= 0 {
+			limit = 2048
+		}
+		detail = truncateString(string(body), limit)
+	}
+	upstreamRequestID := ""
+	if resp != nil {
+		upstreamRequestID = resp.Header.Get("x-request-id")
+	}
+	if upstreamRequestID == "" {
+		var envelope struct {
+			Error struct {
+				RequestID string `json:"request_id"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(body, &envelope) == nil && clientErrorIdentifier.MatchString(envelope.Error.RequestID) {
+			upstreamRequestID = envelope.Error.RequestID
+		}
+	}
+	setOpsUpstreamError(c, http.StatusForbidden, fields.Message, detail)
+	event := OpsUpstreamErrorEvent{
+		UpstreamStatusCode:   http.StatusForbidden,
+		UpstreamRequestID:    upstreamRequestID,
+		Passthrough:          passthrough,
+		Kind:                 "request_rejection",
+		Message:              fields.Message,
+		Detail:               detail,
+		UpstreamResponseBody: detail,
+	}
+	if account != nil {
+		event.ProxyID = opsUpstreamProxyID(account)
+		event.ProxyName = opsUpstreamProxyName(account)
+		event.Platform = account.Platform
+		event.AccountID = account.ID
+		event.AccountName = account.Name
+	}
+	appendOpsUpstreamError(c, event)
+	writeOpenAIErrorFields(c, fields, false, nil)
+	return fmt.Errorf("upstream request rejection: %s", fields.Message)
+}
