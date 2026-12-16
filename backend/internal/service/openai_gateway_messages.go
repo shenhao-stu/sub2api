@@ -734,7 +734,7 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 	}
 
 	anthropicResp := apicompat.ResponsesToAnthropic(finalResponse, originalModel)
-	anthropicResp.Usage.ServerToolUse = grokSearchMeter(searchCount)
+	anthropicResp.Usage.ServerToolUse = grokSearchMeter(searchCount + relayedSearchCount(account, finalResponse, originalModel, upstreamModel))
 
 	if s.responseHeaderFilter != nil {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
@@ -1072,6 +1072,9 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	searchCount := 0
 	streamSearchSeen := make(map[string]struct{})
 	countSearch := account != nil && account.IsGrok()
+	// A Gemini relay's searches go to the caller with the usage, and nowhere else.
+	relayedSearches := 0
+	relaysSearches := relaysSearchCount(account, originalModel, upstreamModel)
 
 	scanner := s.newUpstreamSSEScanner(resp.Body)
 
@@ -1140,6 +1143,8 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		}
 		if countSearch {
 			searchCount += countGrokNativeSearchCallsInSSEDataDedup([]byte(payload), streamSearchSeen)
+		} else if relaysSearches {
+			relayedSearches += countGrokNativeSearchCallsInSSEDataDedup([]byte(payload), streamSearchSeen)
 		}
 
 		var event apicompat.ResponsesStreamEvent
@@ -1238,7 +1243,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		if !clientDisconnected {
 			for _, evt := range events {
 				if evt.Usage != nil {
-					evt.Usage.ServerToolUse = grokSearchMeter(searchCount)
+					evt.Usage.ServerToolUse = grokSearchMeter(searchCount + relayedSearches)
 				}
 				sse, err := apicompat.ResponsesAnthropicEventToSSE(evt)
 				if err != nil {
@@ -1276,7 +1281,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		if finalEvents := apicompat.FinalizeResponsesAnthropicStream(state); len(finalEvents) > 0 && !clientDisconnected {
 			for _, evt := range finalEvents {
 				if evt.Usage != nil {
-					evt.Usage.ServerToolUse = grokSearchMeter(searchCount)
+					evt.Usage.ServerToolUse = grokSearchMeter(searchCount + relayedSearches)
 				}
 				sse, err := apicompat.ResponsesAnthropicEventToSSE(evt)
 				if err != nil {
