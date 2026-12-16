@@ -364,7 +364,7 @@ func TestNormalizeOpenAIResponsesLitePayloads_PreserveLargeSequence(t *testing.T
 		normalize func([]byte) ([]byte, bool, error)
 	}{
 		{name: "OAuth-like tools normalization", normalize: normalizeOpenAIResponsesLiteToolsPayload},
-		{name: "API key parallel normalization", normalize: normalizeOpenAIResponsesLiteParallelToolCallsPayload},
+		{name: "API key Lite normalization", normalize: normalizeOpenAIResponsesLiteAPIKeyPayload},
 	}
 
 	for _, tt := range tests {
@@ -558,6 +558,7 @@ func TestOpenAIGatewayServiceForward_PinsParallelToolCallsForToollessResponsesLi
 					require.NoError(t, err)
 					require.NotNil(t, result)
 					require.Equal(t, "true", upstream.lastReq.Header.Get(responsesLiteHeader))
+					require.Equal(t, "all_turns", gjson.GetBytes(upstream.lastBody, "reasoning.context").String())
 					require.Equal(t, gjson.False, gjson.GetBytes(upstream.lastBody, "parallel_tool_calls").Type, string(upstream.lastBody))
 				})
 			}
@@ -606,9 +607,107 @@ func TestOpenAIGatewayServiceForward_DisablesParallelToolCallsForResponsesLiteAP
 			require.NoError(t, err)
 			require.NotNil(t, result)
 			require.Equal(t, "true", upstream.lastReq.Header.Get(responsesLiteHeader))
+			require.Equal(t, "all_turns", gjson.GetBytes(upstream.lastBody, "reasoning.context").String())
 			require.True(t, gjson.GetBytes(upstream.lastBody, "tools").IsArray())
 			require.True(t, gjson.GetBytes(upstream.lastBody, "parallel_tool_calls").Exists())
 			require.False(t, gjson.GetBytes(upstream.lastBody, "parallel_tool_calls").Bool())
 		})
+	}
+}
+
+func TestResponsesLiteAPIKeyPiContext(t *testing.T) {
+	account := &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+	for _, tc := range []struct{ name, reason string }{
+		{"omitted", ""}, {"null", `,"reasoning":null`}, {"partial", `,"reasoning":{"effort":"high","summary":"auto"}`}, {"current", `,"reasoning":{"context":"current_turn"}`}, {"correct", `,"reasoning":{"context":"all_turns"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := []byte(`{"type":"response.create","model":"gpt-6.2-sol","input":[{"type":"function_call_output","call_id":"call_a","output":"ok"}],"prompt_cache_key":"session","parallel_tool_calls":false,"tools":[{"type":"function","name":"lookup"}]` + tc.reason + `}`)
+			out, changed, err := normalizeOpenAIResponsesLitePayloadForAccount(b, account)
+			require.NoError(t, err)
+			require.Equal(t, "all_turns", gjson.GetBytes(out, "reasoning.context").String())
+			require.Equal(t, tc.name != "correct", changed)
+			for _, k := range []string{"model", "input", "prompt_cache_key", "parallel_tool_calls", "tools", "reasoning.effort", "reasoning.summary"} {
+				require.JSONEq(t, "["+gjson.GetBytes(b, k).Raw+"]", "["+gjson.GetBytes(out, k).Raw+"]", k)
+			}
+			again, changed, err := normalizeOpenAIResponsesLitePayloadForAccount(out, account)
+			require.NoError(t, err)
+			require.False(t, changed)
+			require.Equal(t, out, again)
+		})
+	}
+	invalid := []byte(`{"reasoning":"high"}`)
+	raw, changed, err := normalizeOpenAIResponsesLitePayloadForAccount(invalid, account)
+	var invalidField *openAIResponsesLiteValidationError
+	require.ErrorAs(t, err, &invalidField)
+	require.Equal(t, "reasoning", invalidField.param)
+	require.False(t, changed)
+	require.Equal(t, invalid, raw)
+}
+
+func TestOpenAIResponsesPiRelayDefault(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name              string
+		models            any
+		contextValue      string
+		lite, passthrough bool
+		want              string
+	}{
+		{"pi_default", []any{"gpt-6.2-sol"}, "", false, false, "all_turns"},
+		{"pi_passthrough", []string{"gpt-6.2-sol"}, "", false, true, "all_turns"},
+		{"ordinary_account", nil, "", false, false, ""},
+		{"wrong_model", []any{"gpt-6.3-astra"}, "", false, false, ""},
+		{"malformed_config", true, "", false, false, ""},
+		{"explicit_nonlite", []any{"gpt-6.2-sol"}, "current_turn", false, false, "current_turn"},
+		{"lite_explicit", nil, "current_turn", true, false, "all_turns"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			c.Request.Header.Set("User-Agent", "pi/1.7.0")
+			if tc.lite {
+				c.Request.Header.Set(responsesLiteHeader, "true")
+			}
+			upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_pi\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\ndata: [DONE]\n\n"))}}
+			svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+			account := &Account{ID: 559, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Concurrency: 1, Schedulable: true, RateMultiplier: f64p(1), Credentials: map[string]any{"api_key": "sk-test"}, Extra: map[string]any{"openai_passthrough": tc.passthrough, "openai_responses_all_turns_models": tc.models}}
+			field := ""
+			if tc.contextValue != "" {
+				field = `,"context":"` + tc.contextValue + `"`
+			}
+			b := []byte(`{"model":"gpt-6.2-sol","input":[{"role":"developer","content":"Test."},{"role":"user","content":[{"type":"input_text","text":"OK"}]}],"stream":true,"store":false,"tools":[{"type":"function","name":"test_ping","parameters":{"type":"object","properties":{}}}],"reasoning":{"effort":"medium","summary":"auto"` + field + `},"include":["reasoning.encrypted_content"]}`)
+			before := bytes.Clone(b)
+			result, err := svc.Forward(context.Background(), c, account, b)
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.Equal(t, before, b)
+			require.Len(t, upstream.requests, 1)
+			require.Equal(t, tc.lite, isOpenAIResponsesLiteHeader(upstream.lastReq.Header.Get(responsesLiteHeader)))
+			require.Equal(t, tc.want, gjson.GetBytes(upstream.lastBody, "reasoning.context").String())
+			require.Equal(t, "medium", gjson.GetBytes(upstream.lastBody, "reasoning.effort").String())
+			require.Equal(t, "auto", gjson.GetBytes(upstream.lastBody, "reasoning.summary").String())
+			require.Equal(t, "test_ping", gjson.GetBytes(upstream.lastBody, "tools.0.name").String())
+		})
+	}
+}
+
+func TestRelayReasoningContextIsNarrowAndPreservesInput(t *testing.T) {
+	a := &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Extra: map[string]any{OpenAIResponsesAllTurnsModelsKey: []any{"gpt-6.2-sol"}}}
+	for _, v := range []string{"", `,"reasoning":null`, `,"reasoning":{"context":null,"effort":"medium"}`} {
+		b := []byte(`{"model":"gpt-6.2-sol", "input":[{ "type":"function_call_output", "call_id":"abc", "output":"done" }], "sequence":900719925474099312345, "prompt_cache_key":"x"` + v + `}`)
+		got, err := defaultRelayReasoningContext(b, a)
+		require.NoError(t, err)
+		require.Equal(t, "all_turns", gjson.GetBytes(got, "reasoning.context").String())
+		for _, k := range []string{"reasoning.effort", "input", "sequence", "prompt_cache_key"} {
+			require.Equal(t, gjson.GetBytes(b, k).Raw, gjson.GetBytes(got, k).Raw)
+		}
+		again, err := defaultRelayReasoningContext(got, a)
+		require.NoError(t, err)
+		require.Equal(t, got, again)
+	}
+	for _, v := range []string{`{"model":"gpt-6.2-sol","reasoning":"bad"}`, `{"model":"gpt-6.2-sol","reasoning":{"context":"current_turn"}}`, `{"model":"gpt-6.1-sol"}`} {
+		got, err := defaultRelayReasoningContext([]byte(v), a)
+		require.NoError(t, err)
+		require.Equal(t, v, string(got))
 	}
 }

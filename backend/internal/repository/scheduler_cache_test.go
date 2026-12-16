@@ -229,3 +229,11 @@ func TestGrokTextStandbyProjection(t *testing.T) {
 	require.Equal(t, 0.14, projected.Extra[service.GrokTextStandbyMaxRateKey])
 	require.NotContains(t, projected.Extra, "unrelated")
 }
+
+func TestSchedulerMetadataPreservesResponsesAllTurnsOptIn(t *testing.T) {
+	models := []any{"gpt-6.2-sol"}
+	a := service.Account{ID: 42, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Extra: map[string]any{service.OpenAIResponsesAllTurnsModelsKey: models, "private_diagnostic": "excluded"}}
+	got := buildSchedulerMetadataAccount(a)
+	require.Equal(t, models, got.Extra[service.OpenAIResponsesAllTurnsModelsKey])
+	require.NotContains(t, got.Extra, "private_diagnostic")
+}

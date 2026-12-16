@@ -842,7 +842,7 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 
 	chatResp := apicompat.ResponsesToChatCompletions(finalResponse, originalModel)
 	if chatResp.Usage != nil {
-		chatResp.Usage.ServerToolUse = grokSearchMeter(searchCount)
+		chatResp.Usage.ServerToolUse = grokSearchMeter(searchCount + relayedSearchCount(account, finalResponse, originalModel, upstreamModel))
 	}
 	gemini := newGeminiChatDelivery(originalModel, upstreamModel)
 	if gemini.enabled {
@@ -1009,6 +1009,9 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 	searchCount := 0
 	streamSearchSeen := make(map[string]struct{})
 	countSearch := account != nil && account.IsGrok()
+	// A Gemini relay's searches go to the caller with the usage, and nowhere else.
+	relayedSearches := 0
+	relaysSearches := relaysSearchCount(account, originalModel, upstreamModel)
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
 		observer = beginUpstreamResponseModelObservation(c)
@@ -1066,6 +1069,8 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		}
 		if countSearch {
 			searchCount += countGrokNativeSearchCallsInSSEDataDedup([]byte(payload), streamSearchSeen)
+		} else if relaysSearches {
+			relayedSearches += countGrokNativeSearchCallsInSSEDataDedup([]byte(payload), streamSearchSeen)
 		}
 
 		payloadBytes := []byte(payload)
@@ -1241,7 +1246,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		if !clientDisconnected {
 			for _, chunk := range chunks {
 				if chunk.Usage != nil {
-					chunk.Usage.ServerToolUse = grokSearchMeter(searchCount)
+					chunk.Usage.ServerToolUse = grokSearchMeter(searchCount + relayedSearches)
 				}
 				refusalDetector.ObserveChatChunk(chunk)
 				sse, err := apicompat.ChatChunkToSSE(chunk)
@@ -1311,7 +1316,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		if finalChunks := apicompat.FinalizeResponsesChatStream(state); len(finalChunks) > 0 && !clientDisconnected {
 			for _, chunk := range finalChunks {
 				if chunk.Usage != nil {
-					chunk.Usage.ServerToolUse = grokSearchMeter(searchCount)
+					chunk.Usage.ServerToolUse = grokSearchMeter(searchCount + relayedSearches)
 				}
 				refusalDetector.ObserveChatChunk(chunk)
 				sse, err := apicompat.ChatChunkToSSE(chunk)
