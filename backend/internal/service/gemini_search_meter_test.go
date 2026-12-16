@@ -4,6 +4,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -218,6 +220,42 @@ func TestRelaysSearchCount(t *testing.T) {
 	// Grok's searches are this ledger's, whatever the model is called.
 	require.False(t, relaysSearchCount(grok, "grok-4.7"))
 	require.False(t, relaysSearchCount(grok, "gemini-3.8-flash"))
-	require.Equal(t, 0, relayedSearchCount(grok, nil, "gemini-3.8-flash"))
+	var answered apicompat.ResponsesResponse
+	require.NoError(t, json.Unmarshal([]byte(`{"id":"resp_search","status":"completed","output":[`+relaySearchMessage+`,`+relaySearchItem("0")+`,`+relaySearchItem("1")+`]}`), &answered))
+	require.Equal(t, 2, relayedSearchCount(relay, &answered, "gemini-3.8-flash"))
+	require.Equal(t, 0, relayedSearchCount(relay, &answered, "gpt-6-sol"))
+	require.Equal(t, 0, relayedSearchCount(grok, &answered, "gemini-3.8-flash"))
+	require.Equal(t, 2, grokResponseSearchCount(grok, &answered))
 	require.Equal(t, 0, relayedSearchCount(relay, nil, "gemini-3.8-flash"))
+}
+
+// A turn cut short by the output limit still ended with usage, and its
+// searches ran: the caller is told of them as of a completed one.
+func TestGeminiRelaySearchCountOfATurnTheOutputLimitCut(t *testing.T) {
+	model, upstream := "gemini-3.8-flash", "gemini-3.8-flash-medium"
+	final := `{"id":"resp_search","object":"response","model":"` + upstream + `","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[` + relaySearchMessage + `,` + relaySearchItem("0") + `],"usage":{"input_tokens":100,"output_tokens":20,"total_tokens":120}}`
+	body := relaySearchEvent(`{"type":"response.created","response":{"id":"resp_search","model":"`+upstream+`"}}`) +
+		relaySearchEvent(`{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"grounded answer"}`) +
+		relaySearchEvent(`{"type":"response.output_item.done","output_index":0,"item":`+relaySearchMessage+`}`) +
+		relaySearchEvent(`{"type":"response.output_item.done","output_index":1,"item":`+relaySearchItem("0")+`}`) +
+		relaySearchEvent(`{"type":"response.incomplete","response":`+final+`}`)
+	for _, chat := range []bool{true, false} {
+		for _, sse := range []bool{true, false} {
+			t.Run(relaySearchName("gemini", chat, sse), func(t *testing.T) {
+				c, rec := relaySearchContext(chat)
+				svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig()}
+				result, err := runRelaySearchTurn(svc, rawChatCompletionsTestAccount(), c, chat, sse, model, upstream, body)
+				require.NoError(t, err)
+				require.Equal(t, 0, result.SearchCount)
+				require.Nil(t, result.Usage.ServerToolUse)
+				told := int64(0)
+				eachRelaySearchPayload(rec, sse, func(data []byte) {
+					if n := gjson.GetBytes(data, "usage.server_tool_use.web_search_requests").Int(); n > told {
+						told = n
+					}
+				})
+				require.Equal(t, int64(1), told, "search count told to the caller")
+			})
+		}
+	}
 }
