@@ -151,6 +151,12 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		if changed {
 			body = liteBody
 		}
+	} else if !isOpenAIResponsesCompactPath(c) {
+		defaulted, defaultErr := defaultRelayReasoningContext(body, account)
+		if defaultErr != nil {
+			return nil, fmt.Errorf("set relay reasoning context: %w", defaultErr)
+		}
+		body = defaulted
 	}
 	passthroughEnabled := account.IsOpenAIPassthroughEnabled()
 	compactPath := isOpenAIResponsesCompactPath(c)

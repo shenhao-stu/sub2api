@@ -1420,6 +1420,7 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
 		"mixed_scheduling",
 		// 账号亲和可见性过滤(listSchedulableAccounts)读的是本投影：裁掉它，
 		// 保留账号在快照里会退化成开放账号，对所有请求可见——硬 1:1 失效。
+		service.OpenAIResponsesAllTurnsModelsKey,
 		service.AffinityTagsExtraKey,
 		service.AffinityWaitBeforeSharedExtraKey,
 		service.BusyStickyFallbackTagsExtraKey,

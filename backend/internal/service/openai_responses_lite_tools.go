@@ -3,8 +3,46 @@ package service
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
+
+	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
+
+// OpenAIResponsesAllTurnsModelsKey is an account-side list of exact model IDs.
+// Some relays select Lite internally even for ordinary Responses requests.
+const OpenAIResponsesAllTurnsModelsKey = "openai_responses_all_turns_models"
+
+// Only default the missing context. Do not opt the client into Lite, change
+// its tools, or override a caller's explicit non-Lite context. A path edit
+// leaves the input prefix and the original bytes for other accounts intact.
+func defaultRelayReasoningContext(body []byte, account *Account) ([]byte, error) {
+	if account == nil || !account.IsOpenAIApiKey() || account.Extra[OpenAIResponsesAllTurnsModelsKey] == nil {
+		return body, nil
+	}
+	model := gjson.GetBytes(body, "model")
+	if model.Type != gjson.String || model.Str == "" {
+		return body, nil
+	}
+	switch allowed := account.Extra[OpenAIResponsesAllTurnsModelsKey].(type) {
+	case []string:
+		if !slices.Contains(allowed, model.Str) {
+			return body, nil
+		}
+	case []any:
+		if !slices.Contains(allowed, any(model.Str)) {
+			return body, nil
+		}
+	default:
+		return body, nil
+	}
+	reasoning := gjson.GetBytes(body, "reasoning")
+	if reasoning.Type != gjson.Null && (!reasoning.IsObject() || reasoning.Get("context").Type != gjson.Null) {
+		return body, nil
+	}
+	return sjson.SetBytes(body, "reasoning.context", "all_turns")
+}
 
 type openAIResponsesLiteValidationError struct {
 	param   string
@@ -252,12 +290,18 @@ func normalizeOpenAIResponsesLiteToolsPayload(body []byte) ([]byte, bool, error)
 	return rebuilt, true, nil
 }
 
-func normalizeOpenAIResponsesLiteParallelToolCallsPayload(body []byte) ([]byte, bool, error) {
+// API-key relays keep their native tool declarations and history. Lite still
+// requires all-turn reasoning even when parallel_tool_calls was already false.
+func normalizeOpenAIResponsesLiteAPIKeyPayload(body []byte) ([]byte, bool, error) {
 	var requestBody map[string]any
 	if err := decodeOpenAIJSONUseNumber(body, &requestBody); err != nil {
 		return body, false, fmt.Errorf("decode responses Lite request body: %w", err)
 	}
-	changed, err := ensureOpenAIResponsesLiteParallelToolCalls(requestBody, false)
+	changed, err := ensureOpenAIResponsesLiteReasoningContext(requestBody)
+	if err != nil {
+		return body, false, err
+	}
+	changed, err = ensureOpenAIResponsesLiteParallelToolCalls(requestBody, changed)
 	if err != nil || !changed {
 		return body, false, err
 	}
@@ -275,5 +319,5 @@ func normalizeOpenAIResponsesLitePayloadForAccount(body []byte, account *Account
 	if account.IsOpenAIOAuthLike() {
 		return normalizeOpenAIResponsesLiteToolsPayload(body)
 	}
-	return normalizeOpenAIResponsesLiteParallelToolCallsPayload(body)
+	return normalizeOpenAIResponsesLiteAPIKeyPayload(body)
 }
