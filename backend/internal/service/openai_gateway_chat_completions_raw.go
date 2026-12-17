@@ -401,10 +401,11 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 		flushPending = false
 	}
+	streamInterval := anthropicNativeStreamInterval(s.cfg)
 	var streamReader io.Reader = resp.Body
 	// With heartbeats the scanner runs in a separate goroutine. Leave writes
 	// to the event loop in that case so the response writer has one owner.
-	if keepaliveInterval <= 0 {
+	if keepaliveInterval <= 0 && streamInterval <= 0 {
 		streamReader = &flushBeforeUpstreamRead{r: resp.Body, flush: flushToClient}
 	}
 	scanner := s.newUpstreamSSEScanner(streamReader)
@@ -481,7 +482,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 	}
 
-	scanErr := scanOpenAIChatLines(scanner, keepaliveInterval, func(line string) {
+	handleLine := func(line string) {
 		refusalDetector.ObserveSSELine(line)
 		if payload, ok := extractOpenAISSEDataLine(line); ok {
 			if grokPrefix != nil {
@@ -545,7 +546,8 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 			}
 			downstreamFrameOpen = line != ""
 		}
-	}, func() {
+	}
+	onKeepalive := func() {
 		if c.Request.Context().Err() != nil {
 			clientDisconnected = true
 		}
@@ -565,8 +567,52 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 		c.Writer.Flush()
 		lastWriteAt = time.Now()
-	})
+	}
+	var scanErr error
+	if streamInterval <= 0 {
+		scanErr = scanOpenAIChatLines(scanner, keepaliveInterval, handleLine, onKeepalive)
+	} else {
+		pump := newAnthropicNativeLinePump(scanner, streamInterval, s.cfg)
+		defer pump.stop()
+		var ticks <-chan time.Time
+		if keepaliveInterval > 0 {
+			ticker := time.NewTicker(keepaliveInterval)
+			defer ticker.Stop()
+			ticks = ticker.C
+		}
+		for {
+			line, rerr := pump.nextWithHeartbeat(nil, ticks, onKeepalive)
+			if rerr != nil {
+				if !errors.Is(rerr, io.EOF) {
+					scanErr = rerr
+				}
+				break
+			}
+			handleLine(line)
+			if len(pump.events) == 0 {
+				flushToClient()
+			}
+		}
+	}
 	flushToClient()
+
+	if errors.Is(scanErr, errAnthropicNativeStreamIdle) {
+		// 关闭上游连接，解除泵 goroutine 阻塞的读并归还连接池位。
+		_ = resp.Body.Close()
+		if terminal.Terminated() {
+			// 终止信号已到、只是上游未关连接：按正常收流处理。
+			scanErr = nil
+		} else if !clientDisconnected {
+			logger.L().Warn("openai chat_completions raw: data interval timeout",
+				zap.String("request_id", requestID),
+				zap.String("model", originalModel),
+				zap.Duration("interval", streamInterval),
+			)
+			if s.rateLimitService != nil && c.Request != nil {
+				s.rateLimitService.HandleStreamTimeout(c.Request.Context(), account, originalModel)
+			}
+		}
+	}
 
 	resultWithUsage := func() *OpenAIForwardResult {
 		return &OpenAIForwardResult{
@@ -605,7 +651,8 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	if handleGrokFirstSemanticTimeout(c, account, scanErr, &usage) {
 		return resultWithUsage(), scanErr
 	}
-	if scanErr != nil && !errors.Is(scanErr, context.Canceled) && !errors.Is(scanErr, context.DeadlineExceeded) {
+	if scanErr != nil && !errors.Is(scanErr, context.Canceled) && !errors.Is(scanErr, context.DeadlineExceeded) &&
+		!errors.Is(scanErr, errAnthropicNativeStreamIdle) {
 		logger.L().Warn("openai chat_completions raw: stream read error",
 			zap.Error(scanErr),
 			zap.String("request_id", requestID),

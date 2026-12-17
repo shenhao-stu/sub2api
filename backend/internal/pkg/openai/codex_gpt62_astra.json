@@ -1,4 +1,5 @@
 {
+  "minimal_client_version": "0.166.0",
   "slug": "gpt-6.2-astra",
   "display_name": "GPT-6.2-Astra",
   "description": "Our most capable model for complex coding and professional work.",

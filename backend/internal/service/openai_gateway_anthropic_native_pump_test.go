@@ -411,3 +411,21 @@ func TestResponsesBufferedFromNativeAnthropic_ToolArgumentsAreValidJSON(t *testi
 		t.Fatalf("expected valid tool arguments, got %q", args)
 	}
 }
+
+func TestAnthropicNativeLinePumpLocalHeartbeatCannotExtendIdleDeadline(t *testing.T) {
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	defer pw.Close()
+	pump := newAnthropicNativeLinePump(bufio.NewScanner(pr), 150*time.Millisecond)
+	defer pump.stop()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	// Bound a regression that restarts the deadline on every local tick.
+	stop := time.AfterFunc(3*time.Second, func() { _ = pw.Close() })
+	defer stop.Stop()
+	n := 0
+	_, err := pump.nextWithHeartbeat(nil, ticker.C, func() { n++ })
+	if n == 0 || err != errAnthropicNativeStreamIdle {
+		t.Fatalf("local ticks=%d, expected upstream idle, got %v", n, err)
+	}
+}

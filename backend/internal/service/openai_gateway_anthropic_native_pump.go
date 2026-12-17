@@ -96,22 +96,32 @@ func (p *anthropicNativeLinePump) next() (string, error) {
 // nextOrClientGone 与 next 相同，另在等待期间 clientGone 关闭时返回
 // errAnthropicNativeClientGone。clientGone 为 nil 时不监听。
 func (p *anthropicNativeLinePump) nextOrClientGone(clientGone <-chan struct{}) (string, error) {
+	return p.nextWithHeartbeat(clientGone, nil, nil)
+}
+
+// Only received upstream events reset the read deadline. Heartbeats are
+// written by the consumer so they cannot race with a response frame.
+func (p *anthropicNativeLinePump) nextWithHeartbeat(clientGone <-chan struct{}, ticks <-chan time.Time, onTick func()) (string, error) {
 	var timeoutCh <-chan time.Time
 	if p.timer != nil {
 		timeoutCh = p.timer.C
 	}
-	select {
-	case ev, ok := <-p.events:
-		return p.deliver(ev, ok)
-	case <-timeoutCh:
+	for {
 		select {
+		case <-ticks:
+			onTick()
 		case ev, ok := <-p.events:
 			return p.deliver(ev, ok)
-		default:
-			return "", errAnthropicNativeStreamIdle
+		case <-timeoutCh:
+			select {
+			case ev, ok := <-p.events:
+				return p.deliver(ev, ok)
+			default:
+				return "", errAnthropicNativeStreamIdle
+			}
+		case <-clientGone:
+			return "", errAnthropicNativeClientGone
 		}
-	case <-clientGone:
-		return "", errAnthropicNativeClientGone
 	}
 }
 

@@ -99,7 +99,7 @@ func TestGrokLegacyCooldownSelection(t *testing.T) {
 						require.NoError(t, svc.setStickySessionAccountID(ctx, nil, session, blocked.ID, time.Hour))
 					}
 					selection, err := svc.selectAccountWithLoadAwareness(ctx, nil, PlatformGrok, session,
-						"public-alias", nil, false, "", false)
+						"public-alias", nil, false, "", false, OpenAIUpstreamTransportAny)
 					require.NoError(t, err)
 					require.NotNil(t, selection)
 					defer releaseLegacySchedulerDecisionSelection(selection)
