@@ -1144,12 +1144,12 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	// A failure that does not fail over still shows the client the prelude it
 	// would have seen without holding.
 	releaseHeld := func() {
-		if held.Len() > 0 && !clientDisconnected && emit("", true) == nil {
+		if held.Len() > 0 && !clientDisconnected && c.Request.Context().Err() == nil && emit("", true) == nil {
 			c.Writer.Flush()
 		}
 	}
 
-	// processDataLine handles a single "data: ..." SSE line from upstream.
+	// Preserve exactly one metered interruption when the upstream loses its terminal.
 	defer func() {
 		if forwardErr == nil || terminalEventType != "" || clientDisconnected || c.Request.Context().Err() != nil || (!openAIUsageHasTokens(&usage) && !hasMeteredSearch(&usage)) {
 			return
@@ -1359,12 +1359,16 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		}
 	}
 	missingTerminalErr := func() (*OpenAIForwardResult, error) {
+		// A held prelude hasn't written to the socket, so there may be no write error yet.
+		if c.Request.Context().Err() != nil {
+			clientDisconnected = true
+		}
 		result := resultWithUsage()
 		if clientDisconnected {
 			return result, fmt.Errorf("stream usage incomplete: missing terminal event")
 		}
 		message := "OpenAI messages stream ended before a terminal event"
-		if !clientOutputStarted && !openAIUsageHasTokens(&usage) && !hasMeteredSearch(&usage) && c.Request.Context().Err() == nil {
+		if !clientOutputStarted && !openAIUsageHasTokens(&usage) && !hasMeteredSearch(&usage) {
 			return result, s.newOpenAIStreamFailoverError(c, account, false, requestID, nil, message)
 		}
 		s.recordOpenAIMessagesStreamUpstreamError(c, account, requestID, "stream_missing_terminal", message)

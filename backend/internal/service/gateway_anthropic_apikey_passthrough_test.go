@@ -1918,6 +1918,23 @@ func TestSonnet55BedrockCCCompatTransformsBeforeValidation(t *testing.T) {
 	}
 }
 
+// This suite also builds without the unit-only rate-limit fixtures.
+type cpaPoolCooldownRepo struct {
+	AccountRepository
+	lastModelRateLimitScope string
+	rateLimitCalls          int
+}
+
+func (r *cpaPoolCooldownRepo) SetModelRateLimitIfLater(_ context.Context, _ int64, model string, _ time.Time, _ ...string) error {
+	r.lastModelRateLimitScope = model
+	return nil
+}
+
+func (r *cpaPoolCooldownRepo) SetRateLimited(context.Context, int64, time.Time) error {
+	r.rateLimitCalls++
+	return nil
+}
+
 func TestGatewayService_CPAAnthropicPoolCooldownDoesNotRetrySamePool(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -1930,7 +1947,7 @@ func TestGatewayService_CPAAnthropicPoolCooldownDoesNotRetrySamePool(t *testing.
 	}
 	upstream.resp.Header.Set("X-CPA-Request-ID", "01a00000-0000-7000-8000-000000000001")
 	cfg := &config.Config{}
-	repo := &modelCooldownRepo{}
+	repo := &cpaPoolCooldownRepo{}
 	svc := &GatewayService{cfg: cfg, httpUpstream: upstream, rateLimitService: NewRateLimitService(repo, nil, cfg, nil, nil)}
 	account := newAnthropicAPIKeyAccountForTest()
 	account.Credentials["pool_mode"] = true
