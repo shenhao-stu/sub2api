@@ -9,11 +9,13 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 )
 
 func DeepSeekToolModel(path string) string {
@@ -37,12 +39,15 @@ func ValidateDeepSeekToolBody(model string, body []byte) error {
 	var text string
 	switch model {
 	case "deepseek-tools-search":
-		if json.Unmarshal(raw["query"], &text) != nil || strings.TrimSpace(text) == "" || utf8.RuneCountInString(text) > 128 {
+		if json.Unmarshal(raw["query"], &text) != nil || strings.TrimSpace(text) == "" {
 			return errors.New("query is required")
+		}
+		if utf8.RuneCountInString(text) > 10000 {
+			return errors.New("query exceeds 10000 characters")
 		}
 		delete(raw, "query")
 		if v, ok := raw["ori_question"]; ok {
-			if string(bytes.TrimSpace(v)) != "null" && (json.Unmarshal(v, &text) != nil || len(text) == 0 || utf8.RuneCountInString(text) > 128) {
+			if string(bytes.TrimSpace(v)) != "null" && (json.Unmarshal(v, &text) != nil || len(text) == 0 || utf8.RuneCountInString(text) > 10000) {
 				return errors.New("invalid original question")
 			}
 			delete(raw, "ori_question")
@@ -126,6 +131,7 @@ func (s *OpenAIGatewayService) ForwardDeepSeekTool(ctx context.Context, c *gin.C
 	SetActualOpenAIUpstreamEndpoint(c, c.FullPath())
 	SetOpsUpstreamModel(c, model)
 	started := time.Now()
+	defer func() { SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(started).Milliseconds()) }()
 	res, err := s.doOpenAIUpstream(req, proxy, a)
 	if err != nil {
 		return nil, err
@@ -136,15 +142,7 @@ func (s *OpenAIGatewayService) ForwardDeepSeekTool(ctx context.Context, c *gin.C
 		return nil, err
 	}
 	if res.StatusCode != http.StatusOK {
-		status := res.StatusCode
-		if status < 400 || status > 599 {
-			status = http.StatusBadGateway
-		}
-		if wait := res.Header.Get("Retry-After"); wait != "" {
-			c.Header("Retry-After", wait)
-		}
-		c.AbortWithStatusJSON(status, gin.H{"error": gin.H{"type": "upstream_error", "message": "DeepSeek tool request failed"}})
-		return nil, fmt.Errorf("tool provider returned status %d", status)
+		return nil, writeDeepSeekToolError(c, a, model, res, data, time.Since(started))
 	}
 	billable, err := deepSeekToolResult(model, data)
 	if err != nil {
@@ -181,4 +179,66 @@ func deepSeekToolResult(model string, data []byte) (bool, error) {
 		}
 	}
 	return false, fmt.Errorf("invalid %s result from provider", model)
+}
+
+// Only classify confirmed target failures as request scoped. A bare 404
+// can instead mean that the provider lost its /tools/fetch route.
+var errDeepSeekToolScoped = errors.New("DeepSeek tool outcome unrelated to account health")
+
+func writeDeepSeekToolError(c *gin.Context, a *Account, model string, res *http.Response, data []byte, elapsed time.Duration) error {
+	status := res.StatusCode
+	if status < 400 || status > 599 {
+		status = http.StatusBadGateway
+	}
+	kind, code, msg := "upstream_error", "deepseek_tool_upstream_error", "DeepSeek tool service returned an unexpected response."
+	scoped := false
+	switch status {
+	case http.StatusNotFound:
+		var reply struct {
+			Error struct{ Code, Type, Message string }
+		}
+		if model == "deepseek-tools-fetch" && json.Unmarshal(data, &reply) == nil &&
+			(reply.Error.Code == "not_found_error" || reply.Error.Type == "not_found_error") &&
+			strings.HasPrefix(strings.ToLower(strings.TrimSpace(reply.Error.Message)), "failed to fetch url") {
+			kind, code, msg = "not_found_error", "deepseek_fetch_unavailable", "No usable content could be retrieved from the target page. Check the URL or choose another public page."
+			MarkOpsRequestScopedError(c, kind)
+			scoped = true
+		} else {
+			code, msg = "deepseek_tool_not_found", "DeepSeek tool resource was not found. Check the provider endpoint."
+		}
+	case http.StatusTooManyRequests:
+		kind, code, msg = "rate_limit_error", "deepseek_tool_rate_limited", "DeepSeek tool requests are temporarily limited. Wait before trying again."
+		scoped = true
+	case http.StatusGatewayTimeout, http.StatusRequestTimeout:
+		code, msg = "deepseek_tool_timeout", "DeepSeek tool timed out. Try later or choose a different source."
+		scoped = true
+	case http.StatusBadRequest, http.StatusUnprocessableEntity:
+		kind, code, msg = "invalid_request_error", "deepseek_tool_invalid_request", "DeepSeek rejected the tool arguments. Check the supplied fields."
+		scoped = true
+	case http.StatusUnauthorized, http.StatusForbidden:
+		code, msg = "deepseek_tool_access_denied", "DeepSeek tool access was denied by the provider."
+	case http.StatusPaymentRequired:
+		code, msg = "deepseek_tool_billing", "DeepSeek tool service has a provider billing issue."
+	}
+	// Never propagate arbitrary upstream messages, target URLs or headers.
+	if wait := strings.TrimSpace(res.Header.Get("Retry-After")); wait != "" && (status == 429 || status == 503) {
+		if n, err := strconv.ParseUint(wait, 10, 32); err == nil {
+			c.Header("Retry-After", strconv.FormatUint(n, 10))
+		} else if t, err := http.ParseTime(wait); err == nil {
+			c.Header("Retry-After", t.UTC().Format(http.TimeFormat))
+		}
+	}
+	var rid string
+	if id, err := uuid.Parse(res.Header.Get("X-Request-Id")); err == nil {
+		rid = id.String()
+	}
+	SetOpsUpstreamError(c, res.StatusCode, msg, code)
+	pid, pname := opsUpstreamProxyAttribution(a)
+	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{Platform: a.Platform, AccountID: a.ID, ProxyID: pid, ProxyName: pname,
+		UpstreamStatusCode: res.StatusCode, UpstreamRequestID: rid, Kind: "http_error", DurationMs: elapsed.Milliseconds(), Stage: "deepseek_tool", Reason: code, Message: msg})
+	c.AbortWithStatusJSON(status, gin.H{"error": gin.H{"type": kind, "code": code, "message": msg}})
+	if scoped {
+		return fmt.Errorf("%w: %s (%d)", errDeepSeekToolScoped, code, status)
+	}
+	return fmt.Errorf("tool provider returned %s (%d)", code, status)
 }

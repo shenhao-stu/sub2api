@@ -98,6 +98,7 @@ func (h *OpenAIGatewayHandler) standaloneSearch(c *gin.Context, toolModel string
 			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "The endpoint determines the tool model")
 			return
 		}
+		setOpsRequestContext(c, toolModel, false)
 		if err := service.ValidateDeepSeekToolBody(toolModel, body); err != nil {
 			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 			return
