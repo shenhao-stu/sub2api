@@ -1775,10 +1775,13 @@ func (s *GeminiMessagesCompatService) skippedErrorPolicyFailoverError(c *gin.Con
 		Message:            upstreamMsg,
 		Detail:             upstreamDetail,
 	})
+	retryable := account.IsPoolMode() && account.IsPoolModeRetryableStatus(statusCode)
 	return &UpstreamFailoverError{
 		StatusCode:             statusCode,
 		ResponseBody:           respBody,
-		RetryableOnSameAccount: account.IsPoolMode() && account.IsPoolModeRetryableStatus(statusCode),
+		RetryableOnSameAccount: retryable,
+		// One failed worker must not park an entire retry-enabled Gemini pool.
+		RequestScopedTransient: retryable && account.Platform == PlatformGemini && statusCode == http.StatusBadGateway,
 	}
 }
 
