@@ -1122,7 +1122,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			if fs.SwitchCount > 0 {
 				requestCtx = service.WithAccountSwitchCount(requestCtx, fs.SwitchCount, h.metadataBridgeEnabled())
 			}
-			if fs.ForceCacheBillingFor(account.ID) {
+			// Decide once for this attempt, while authenticated transit identity is
+			// available. The usage worker later runs with a detached context.
+			forceCacheBilling := fs.forceCacheForMessages(requestCtx, account, reqStream)
+			if forceCacheBilling {
 				requestCtx = service.WithForceCacheBilling(requestCtx)
 			}
 			if isPoolRequest {
@@ -1226,8 +1229,6 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				}
 
 				// 使用量记录通过有界 worker 池提交，避免请求热路径创建无界 goroutine。
-				// ForceCacheBilling 提前拍成标量，避免 worker 闭包保活 failover 状态里的响应体。
-				forceCacheBilling := fs.ForceCacheBillingFor(account.ID)
 				// 池请求按选中平台计量 user×platform 配额（attempt ctx 携带 resolved
 				// 平台）；非池保持准入语义不变。
 				quotaPlatform := service.QuotaPlatform(c.Request.Context(), currentAPIKey)

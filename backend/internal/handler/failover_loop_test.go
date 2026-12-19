@@ -1273,3 +1273,22 @@ func TestWSSameAccountRetryRetainsBoundedRequestScopedCapacityRetry(t *testing.T
 		require.True(t, wsSameAccountRetryAllowed(account, rateLimit, 0))
 	})
 }
+
+func TestTransitStreamMeterSwitch(t *testing.T) {
+	ctx := context.Background()
+	trusted := service.WithAccountAffinityTags(ctx, []string{"getoken:12"})
+	fs := NewFailoverState(3, true)
+	fs.SetBoundAccountID(11)
+	a := &service.Account{ID: 12, Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey, Extra: map[string]any{"anthropic_passthrough": true}}
+	require.False(t, fs.forceCacheForMessages(trusted, a, true))
+	require.Equal(t, FailoverContinue, fs.HandleFailoverError(ctx, &mockTempUnscheduler{}, 11, service.PlatformAnthropic, maxSameAccountRetries, newTestFailoverErr(http.StatusTooManyRequests, false, false)))
+	require.True(t, fs.ForceCacheBillingFor(a.ID))
+	require.False(t, fs.forceCacheForMessages(trusted, a, true))
+	require.True(t, fs.forceCacheForMessages(ctx, a, true))
+	require.True(t, fs.forceCacheForMessages(trusted, a, false))
+	require.True(t, fs.forceCacheForMessages(service.WithAccountAffinityTags(ctx, []string{"a", "b"}), a, true))
+	a.Extra = nil
+	require.True(t, fs.forceCacheForMessages(trusted, a, true))
+	a.ID = 11
+	require.False(t, fs.forceCacheForMessages(trusted, a, true))
+}
