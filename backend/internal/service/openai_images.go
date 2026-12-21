@@ -270,6 +270,9 @@ func (s *OpenAIGatewayService) ParseOpenAIImagesRequest(c *gin.Context, body []b
 	if err := validateCompatibleImagesModel(req.Model); err != nil {
 		return nil, err
 	}
+	if err := validateNanoBanana3(req, req.Model); err != nil {
+		return nil, err
+	}
 	req.SizeTier = normalizeOpenAIImageSizeTier(req.Size)
 	req.RequiredCapability = classifyOpenAIImagesCapability(req)
 	return req, nil
@@ -648,10 +651,57 @@ func validateOpenAIImagesModel(model string) error {
 // drives native Responses tool conversion, pricing and rate-limit policy.
 func isGeminiCompatibleImageModel(model string) bool {
 	model = strings.ToLower(strings.TrimSpace(model))
-	return model == "nano-banana-2" || model == "nano-banana-pro" ||
+	return isNanoBanana3(model) || model == "nano-banana-2" || model == "nano-banana-pro" ||
 		model == "nano-banana-2.1" || model == "gemini-nano-banana-2.1" ||
 		(strings.HasPrefix(model, "gemini-") &&
 			(strings.HasSuffix(model, "-image") || strings.Contains(model, "-image-")))
+}
+
+// Nano Banana 3 is available via the API-key Images transport. Only
+// single-image generation and the billable size tiers have been admitted.
+func isNanoBanana3(model string) bool {
+	return model == "nano-banana-3" || model == "gemini-nano-banana-3"
+}
+
+func validateNanoBanana3(req *OpenAIImagesRequest, model string) error {
+	if !isNanoBanana3(strings.ToLower(strings.TrimSpace(model))) {
+		return nil
+	}
+	if req.Endpoint != openAIImagesGenerationsEndpoint || req.Multipart || req.Stream || req.N != 1 {
+		return fmt.Errorf("nano-banana-3 requires non-streaming /v1/images/generations with n=1")
+	}
+	// Reject ambiguous duplicates and vendor-specific overrides such as
+	// generationConfig.imageConfig.imageSize that could override size or n.
+	seen := map[string]bool{}
+	var invalid bool
+	gjson.ParseBytes(req.Body).ForEach(func(k, v gjson.Result) bool {
+		name := k.String()
+		if seen[name] {
+			invalid = true
+			return false
+		}
+		seen[name] = true
+		switch name {
+		case "model", "prompt", "size", "response_format", "user":
+			invalid = v.Type != gjson.String
+		case "n":
+			invalid = v.Raw != "1"
+		case "stream":
+			invalid = v.Type != gjson.False
+		default:
+			invalid = true
+		}
+		return !invalid
+	})
+	if invalid {
+		return fmt.Errorf("nano-banana-3 requires a single JSON request with model, prompt, optional size, response_format, user, n=1 or stream=false")
+	}
+	switch strings.ToLower(req.Size) {
+	case "", "1024x1024", "2048x2048", "4096x4096":
+		return nil
+	default:
+		return fmt.Errorf("nano-banana-3 size must be 1024x1024, 2048x2048 or 4096x4096")
+	}
 }
 
 func validateCompatibleImagesModel(model string) error {
@@ -786,6 +836,12 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 		return nil, err
 	}
 	if err := validateCompatibleImagesModel(upstreamModel); err != nil {
+		return nil, err
+	}
+	if err := validateNanoBanana3(parsed, requestModel); err != nil {
+		return nil, err
+	}
+	if err := validateNanoBanana3(parsed, upstreamModel); err != nil {
 		return nil, err
 	}
 	SetOpsUpstreamModel(c, upstreamModel)
