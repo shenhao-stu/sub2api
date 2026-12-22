@@ -132,6 +132,7 @@ func (s *GatewayService) handleSessionAdmissionResponse(c *gin.Context, account 
 	case nativeSessionBusy:
 		fields = openAIClientErrorFields{Type: "rate_limit_error", Code: "conversation_rate_limited", Message: "This conversation already has a request in progress. Wait for it to finish before retrying.", StatusCode: http.StatusTooManyRequests}
 	case nativeSessionCapacity, nativeMemoryPressure:
+		s.noteNativePressure(account)
 		fields = openAIClientErrorFields{Type: "overloaded_error", Code: message, Message: "The model relay is temporarily at capacity. Please retry shortly.", StatusCode: http.StatusTooManyRequests}
 	case nativeIngressBusy:
 		fields = openAIClientErrorFields{Type: "overloaded_error", Code: "native_ingress_busy", Message: "The model relay is temporarily at capacity. Please retry shortly.", StatusCode: http.StatusTooManyRequests}
