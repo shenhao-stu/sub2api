@@ -11,6 +11,14 @@ import (
 
 var nativeClaudeToolReferenceName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
+// The native relay handles a single provider-defined web search separately.
+// Only its omitted schema is valid here. A client tool named web_search still
+// needs a schema, and an explicit null is never an omitted field.
+func isStandaloneNativeWebSearch(tools, tool, schema gjson.Result) bool {
+	return !schema.Exists() && tool.Get("type").Str == toolNameWebSearch2025 &&
+		tool.Get("name").Str == toolNameWebSearch && tools.Get("#").Int() == 1
+}
+
 // ValidateNativeClaudeToolDefinitions mirrors the native relay's stateless
 // tool schema contract. Error messages identify fields without echoing values.
 func ValidateNativeClaudeToolDefinitions(body []byte) error {
@@ -25,13 +33,14 @@ func ValidateNativeClaudeToolDefinitions(body []byte) error {
 	var invalid error
 	tools.ForEach(func(i, tool gjson.Result) bool {
 		name := tool.Get("name")
+		schema := tool.Get("input_schema")
 		_, duplicate := names[name.Str]
 		switch {
 		case !tool.IsObject():
 			invalid = fmt.Errorf("tools[%d]: expected an object", i.Int())
 		case name.Type != gjson.String || !nativeClaudeToolReferenceName.MatchString(name.Str) || duplicate:
 			invalid = fmt.Errorf("tools[%d].name: expected a unique name with 1–64 letters, digits, underscores or hyphens", i.Int())
-		case !tool.Get("input_schema").IsObject():
+		case !schema.IsObject() && !isStandaloneNativeWebSearch(tools, tool, schema):
 			invalid = fmt.Errorf("tools[%d].input_schema: expected an object", i.Int())
 		case tool.Get("description").Exists() && tool.Get("description").Type != gjson.String:
 			invalid = fmt.Errorf("tools[%d].description: expected a string", i.Int())
