@@ -61,12 +61,15 @@ func TestNativeBusyAdmissionDoesNotRetryOrCoolAccount(t *testing.T) {
 			s.rateLimitService = NewRateLimitService(repo, nil, s.cfg, nil, nil)
 			account := newAnthropicAPIKeyAccountForTest()
 			account.Extra["anthropic_passthrough"] = tc.passthrough
+			account.Extra["native_relay_large_body_queue"] = true
+			account.Extra["native_relay_medium_body_group"] = "17"
 			parsed, err := ParseGatewayRequest(NewRequestBodyRef([]byte(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"synthetic"}]}`)), PlatformAnthropic)
 			require.NoError(t, err)
 			result, err := s.Forward(context.Background(), c, account, parsed)
 			require.Error(t, err)
 			require.Nil(t, result, "pre-dispatch rejection has no inferred usage")
 			require.Equal(t, 1, up.callCount)
+			require.Equal(t, tc.code == nativeSessionCapacity || tc.code == nativeMemoryPressure, s.nativeIngressLaneFor(account.ID).underPressure())
 			var failover *UpstreamFailoverError
 			if tc.code == "" {
 				require.ErrorAs(t, err, &failover)

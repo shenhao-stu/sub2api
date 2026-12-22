@@ -107,6 +107,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 	}
 
 	var resp *http.Response
+	var ingress *nativeIngressLease
 	retryStart := time.Now()
 	for attempt := 1; attempt <= maxRetryAttempts; attempt++ {
 		upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, input.RequestStream)
@@ -125,12 +126,12 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 		}
 
 		if attempt == 1 {
-			release, err := s.acquireNativeIngress(c, account, len(wireBody))
+			ingress, err = s.acquireNativeIngress(c, account, len(wireBody))
 			if err != nil {
 				return nil, err
 			}
-			if release != nil {
-				defer release()
+			if ingress != nil {
+				defer ingress.release()
 			}
 		}
 		if err := checkAnthropicRefusalSession(ctx, c); err != nil {
@@ -334,7 +335,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 	var firstTokenMs *int
 	var clientDisconnect bool
 	if input.RequestStream {
-		streamResult, err := s.handleStreamingResponseAnthropicAPIKeyPassthrough(ctx, resp, c, account, input.StartTime, input.RequestModel)
+		streamResult, err := s.streamAnthropicPassthrough(ctx, resp, c, account, input.StartTime, input.RequestModel, ingress)
 		if err != nil {
 			// 流中断时保留已观测到的 usage 与错误一起返回，避免上游已计量的请求
 			// 完全漏记漏计费（issue #5148）。
@@ -478,6 +479,18 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 	account *Account,
 	startTime time.Time,
 	model string,
+) (*streamingResult, error) {
+	return s.streamAnthropicPassthrough(ctx, resp, c, account, startTime, model, nil)
+}
+
+func (s *GatewayService) streamAnthropicPassthrough(
+	ctx context.Context,
+	resp *http.Response,
+	c *gin.Context,
+	account *Account,
+	startTime time.Time,
+	model string,
+	ingress *nativeIngressLease,
 ) (*streamingResult, error) {
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
@@ -682,6 +695,9 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 				if firstTokenMs == nil && trimmed != "" && trimmed != "[DONE]" && !anthropicDataIsHeartbeat(trimmed) {
 					ms := int(time.Since(startTime).Milliseconds())
 					firstTokenMs = &ms
+					if resp.StatusCode == http.StatusOK {
+						ingress.onFirstData(trimmed)
+					}
 				}
 				parseSSEUsagePassthrough(data, usage)
 				if gjson.Valid(trimmed) && gjson.Get(trimmed, "type").String() == "error" && gjson.Get(trimmed, "error").IsObject() {

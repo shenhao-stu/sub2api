@@ -20,8 +20,8 @@ func TestNativeIngressWaitThenForwardOnce(t *testing.T) {
 	acc.Extra["native_relay_large_body_queue"] = true
 	lane := newNativeIngressLane()
 	s.nativeIngressLanes.Store(acc.ID, lane)
-	require.True(t, lane.slots.TryAcquire(2))
-	defer lane.slots.Release(1)
+	require.True(t, lane.slots.TryAcquire(nativeIngressBudget))
+	defer lane.slots.Release(nativeFullWeight)
 	up := &queuedHTTPUpstreamStub{responses: []*http.Response{{
 		StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}},
 		Body: io.NopCloser(strings.NewReader(`{"type":"message","id":"msg_test","role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":7,"output_tokens":1}}`)),
@@ -40,7 +40,7 @@ func TestNativeIngressWaitThenForwardOnce(t *testing.T) {
 	done := make(chan outcome, 1)
 	go func() { result, err := s.Forward(c.Request.Context(), c, acc, parsed); done <- outcome{result, err} }()
 	require.Eventually(t, func() bool { return len(lane.waiters) == 1 }, 2*time.Second, time.Millisecond)
-	lane.slots.Release(1)
+	lane.slots.Release(nativeFullWeight)
 	select {
 	case out := <-done:
 		require.NoError(t, out.err)
@@ -73,8 +73,8 @@ func TestNativeIngressBoundaries(t *testing.T) {
 	}
 	lane := newNativeIngressLane()
 	s.nativeIngressLanes.Store(acc.ID, lane)
-	require.True(t, lane.slots.TryAcquire(2))
-	defer lane.slots.Release(2)
+	require.True(t, lane.slots.TryAcquire(nativeIngressBudget))
+	defer lane.slots.Release(nativeIngressBudget)
 	waiters := make(chan error, 2)
 	for i := 0; i < 2; i++ {
 		go func() { _, err := lane.acquire(ctx, time.Minute); waiters <- err }()
@@ -91,7 +91,7 @@ func TestNativeIngressBoundaries(t *testing.T) {
 	release, err = s.acquireNativeIngress(c, &other, nativeLargeBodyMin)
 	require.NoError(t, err)
 	require.NotNil(t, release)
-	release()
+	release.release()
 	cancel()
 	for i := 0; i < 2; i++ {
 		require.ErrorIs(t, <-waiters, context.Canceled)
