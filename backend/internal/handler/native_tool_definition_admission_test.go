@@ -78,3 +78,22 @@ func TestNativeToolDefinitionPreflightPreservesValidToolsAndScope(t *testing.T) 
 		require.False(t, c.Writer.Written())
 	}
 }
+
+func TestNativeSearchPreflightKeepsOriginalRequest(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	groupID := int64(25)
+	h := &GatewayHandler{cfg: &config.Config{Gateway: config.GatewayConfig{AnthropicNativeToolPreflightGroupIDs: []int64{groupID}}}}
+	key := &service.APIKey{Group: &service.Group{ID: groupID, Platform: service.PlatformAnthropic, ClaudeCodeOnly: true}}
+	for _, path := range []string{"/v1/messages", "/v1/messages/count_tokens"} {
+		t.Run(path, func(t *testing.T) {
+			const body = `{"model":"claude-sonnet-5-6","tools":[{"type":"web_search_20250305","name":"web_search","max_uses":8}],"tool_choice":{"type":"tool","name":"web_search"},"messages":[{"role":"user","content":"fixture"}]}`
+			parsed, err := service.ParseGatewayRequest(service.NewRequestBodyRef([]byte(body)), service.PlatformAnthropic)
+			require.NoError(t, err)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+			require.False(t, h.rejectInvalidNativeToolResult(c, key, parsed))
+			require.False(t, c.Writer.Written())
+			require.Equal(t, body, string(parsed.Body.Bytes()))
+		})
+	}
+}
