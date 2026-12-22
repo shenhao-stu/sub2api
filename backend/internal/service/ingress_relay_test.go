@@ -87,7 +87,7 @@ func TestNativeIngressCommittedStreamInterruption(t *testing.T) {
 			defer l.release()
 			stream := tc.prefix + "event: error\ndata: " + socketError + "\n\n"
 			resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(stream))}
-			result, err := s.streamAnthropicPassthrough(c.Request.Context(), resp, c, a, time.Now(), "claude-opus-5-5", l)
+			result, err := s.streamAnthropicPassthrough(c.Request.Context(), resp, c, a, time.Now(), "claude-opus-5-5", l, nil)
 			require.Error(t, err)
 			require.NotErrorAs(t, err, new(*UpstreamFailoverError))
 			require.True(t, IsResponseCommitted(c))

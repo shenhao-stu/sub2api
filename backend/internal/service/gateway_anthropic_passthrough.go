@@ -108,6 +108,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 
 	var resp *http.Response
 	var ingress *nativeIngressLease
+	var owner *nativeStreamOwner
 	retryStart := time.Now()
 	for attempt := 1; attempt <= maxRetryAttempts; attempt++ {
 		upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, input.RequestStream)
@@ -126,6 +127,15 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 		}
 
 		if attempt == 1 {
+			if input.RequestStream {
+				owner = s.nativeStreamCandidate(c, account, wireBody)
+				if owner != nil {
+					if err = owner.join(c); err != nil {
+						return nil, err
+					}
+					defer owner.finish()
+				}
+			}
 			ingress, err = s.acquireNativeIngress(c, account, len(wireBody))
 			if err != nil {
 				return nil, err
@@ -335,7 +345,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 	var firstTokenMs *int
 	var clientDisconnect bool
 	if input.RequestStream {
-		streamResult, err := s.streamAnthropicPassthrough(ctx, resp, c, account, input.StartTime, input.RequestModel, ingress)
+		streamResult, err := s.streamAnthropicPassthrough(ctx, resp, c, account, input.StartTime, input.RequestModel, ingress, owner)
 		if err != nil {
 			// 流中断时保留已观测到的 usage 与错误一起返回，避免上游已计量的请求
 			// 完全漏记漏计费（issue #5148）。
@@ -343,6 +353,9 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 				return partial, err
 			}
 			return nil, err
+		}
+		if owner != nil {
+			owner.ok = true
 		}
 		usage = streamResult.usage
 		firstTokenMs = streamResult.firstTokenMs
@@ -480,7 +493,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 	startTime time.Time,
 	model string,
 ) (*streamingResult, error) {
-	return s.streamAnthropicPassthrough(ctx, resp, c, account, startTime, model, nil)
+	return s.streamAnthropicPassthrough(ctx, resp, c, account, startTime, model, nil, nil)
 }
 
 func (s *GatewayService) streamAnthropicPassthrough(
@@ -491,6 +504,7 @@ func (s *GatewayService) streamAnthropicPassthrough(
 	startTime time.Time,
 	model string,
 	ingress *nativeIngressLease,
+	owner *nativeStreamOwner,
 ) (*streamingResult, error) {
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
@@ -697,6 +711,7 @@ func (s *GatewayService) streamAnthropicPassthrough(
 					firstTokenMs = &ms
 					if resp.StatusCode == http.StatusOK {
 						ingress.onFirstData(trimmed)
+						owner.start(trimmed)
 					}
 				}
 				parseSSEUsagePassthrough(data, usage)
