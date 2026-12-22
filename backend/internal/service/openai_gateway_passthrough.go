@@ -138,7 +138,6 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	startTime time.Time,
 ) (*OpenAIForwardResult, error) {
 	requestedModel := reqModel
-	upstreamPassthroughModel := ""
 	if isOpenAIResponsesCompactPath(c) {
 		compactMappedModel := s.resolveOpenAICompactFallbackModel(account, reqModel)
 		if compactMappedModel != "" && compactMappedModel != reqModel {
@@ -147,12 +146,11 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				return nil, fmt.Errorf("set compact passthrough model: %w", setErr)
 			}
 			body = nextBody
-			upstreamPassthroughModel = compactMappedModel
 			attemptImageIntentInvalidated = true
 		}
 	}
 
-	if err := rejectDisabledModels(c, s.cfg, requestedModel, upstreamPassthroughModel, gjson.GetBytes(body, "model").String()); err != nil {
+	if err := rejectDisabledModels(c, s.cfg, requestedModel, gjson.GetBytes(body, "model").String()); err != nil {
 		return nil, err
 	}
 
@@ -371,13 +369,16 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	var responseErr error
 	var firstTokenMs *int
 	responseID := ""
+	upstreamPassthroughModel := ""
 	imageCount := 0
 	var imageOutputSizes []string
 	for {
 		actualModel := strings.TrimSpace(gjson.GetBytes(body, "model").String())
 		if actualModel == "" {
-			actualModel = reqModel
+			actualModel = strings.TrimSpace(reqModel)
 		}
+		upstreamPassthroughModel = actualModel
+		beginUpstreamResponseModelObservation(c)
 		SetOpsUpstreamModel(c, actualModel)
 		upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
 		syncOpenAIResponsesInstructionsEcho(c, body)
@@ -427,7 +428,6 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				s.appendOpenAICompactFallbackRetryOps(c, account, resp, probeBody, upstreamMsg, true)
 				fromModel := strings.TrimSpace(gjson.GetBytes(body, "model").String())
 				body = retryBody
-				upstreamPassthroughModel = fallbackModel
 				compactModelFallbackRetried = true
 				SetOpsUpstreamModel(c, fallbackModel)
 				logger.LegacyPrintf(
@@ -465,11 +465,10 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		if reqStream {
 			result, handleErr := s.handleStreamingResponsePassthrough(ctx, resp, c, account, startTime, reqModel, actualModel)
 			if handleErr != nil {
-				if retryBody, fallbackModel, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
+				if retryBody, _, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
 					c, account, requestedModel, body, handleErr, compactModelFallbackRetried, resp,
 				); retry {
 					body = retryBody
-					upstreamPassthroughModel = fallbackModel
 					compactModelFallbackRetried = true
 					continue
 				}
@@ -495,11 +494,10 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		} else {
 			result, handleErr := s.handleNonStreamingResponsePassthrough(ctx, resp, c, account, reqModel, actualModel)
 			if handleErr != nil {
-				if retryBody, fallbackModel, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
+				if retryBody, _, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
 					c, account, requestedModel, body, handleErr, compactModelFallbackRetried, resp,
 				); retry {
 					body = retryBody
-					upstreamPassthroughModel = fallbackModel
 					compactModelFallbackRetried = true
 					continue
 				}
@@ -1920,6 +1918,30 @@ func applyOpenAIStreamFailedErrorPassthroughRule(
 	)
 }
 
+type OpenAIStreamFailedFrame struct {
+	Platform string
+	Payload  []byte
+	Message  string
+}
+
+// ApplyOpenAIStreamFailedFrameRule applies the error passthrough rules to the
+// frame that triggered an exhausted failover, matching it the way
+// applyOpenAIStreamFailedErrorPassthroughRule does for an in-band frame.
+func ApplyOpenAIStreamFailedFrameRule(c *gin.Context, failoverErr *UpstreamFailoverError) (status int, errType string, errMsg string, matched bool) {
+	if failoverErr == nil || failoverErr.StreamFailedFrame == nil {
+		return 0, "", "", false
+	}
+	frame := failoverErr.StreamFailedFrame
+	status, errType, errMsg, matched = applyOpenAIStreamFailedErrorPassthroughRule(c, frame.Platform, frame.Payload, frame.Message)
+	if !matched {
+		return 0, "", "", false
+	}
+	if errMsg == "" {
+		errMsg = frame.Message
+	}
+	return status, errType, errMsg, true
+}
+
 func openAIStreamFailedEventShouldFailover(payload []byte, message string) bool {
 	if _, ok := openAIGenerationFailureFields(payload); ok {
 		return false
@@ -2259,6 +2281,11 @@ func (s *OpenAIGatewayService) newOpenAIStreamFailoverErrorWithModel(
 		classificationHeaders = nil
 	}
 	failoverErr := s.newOpenAIAccountFailoverErrorWithClassificationHeaders(account, statusCode, headers, classificationHeaders, payload, message, shouldDisable, retryableOnSameAccount)
+	// Keep only a bounded error frame in memory for the current request's
+	// exhaustion rule. Do not attach successful output or log this field.
+	if len(payload) > 0 && len(payload) <= 65536 && account != nil && !failoverErr.IsCredentialFailure() {
+		failoverErr.StreamFailedFrame = &OpenAIStreamFailedFrame{Platform: account.Platform, Payload: append([]byte(nil), payload...), Message: message}
+	}
 	if failoverErr.IsCredentialFailure() || failoverErr.RequestScopedTransient {
 		return failoverErr
 	}

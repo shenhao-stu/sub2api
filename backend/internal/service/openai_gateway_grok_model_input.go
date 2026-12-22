@@ -124,8 +124,9 @@ func sanitizeGrokResponsesModelInput(body []byte) ([]byte, error) {
 			if content, exists := item["content"]; exists && content == nil {
 				delete(item, "content")
 			}
-			// xAI requires a summary array even when the item only carries ciphertext.
-			if item["summary"] == nil {
+			// xAI's ModelInput decoder requires summary on every reasoning item
+			// (e.g. Anthropic thinking blocks with signature convert without one).
+			if _, ok := item["summary"].([]any); !ok {
 				item["summary"] = []any{}
 			}
 		} else if itemType == "function_call" {
