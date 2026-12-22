@@ -48,6 +48,7 @@ func nativeStreamingWeight(c *gin.Context, account *Account, size int) int64 {
 var errNativeIngressBusy = errors.New("native relay large request queue full")
 
 type nativeIngressLane struct {
+	streams       sync.Map // nativeRepeatKey -> *nativeStreamOwner; only confirmed live streams
 	slots         *semaphore.Weighted
 	waiters       chan struct{}
 	pressureMu    sync.Mutex
@@ -73,13 +74,17 @@ func (l *nativeIngressLease) release() {
 	}
 }
 
+func nativeAssistantStart(data string) bool {
+	return gjson.Valid(data) && gjson.Get(data, "type").String() == "message_start" &&
+		gjson.Get(data, "message.role").String() == "assistant" && gjson.Get(data, "message.id").Type == gjson.String &&
+		gjson.Get(data, "message.id").String() != ""
+}
+
 func (l *nativeIngressLease) onFirstData(data string) {
 	if l == nil || l.held <= l.streamingWeight || l.lane.underPressure() {
 		return
 	}
-	if !gjson.Valid(data) || gjson.Get(data, "type").String() != "message_start" ||
-		gjson.Get(data, "message.role").String() != "assistant" || gjson.Get(data, "message.id").Type != gjson.String ||
-		gjson.Get(data, "message.id").String() == "" {
+	if !nativeAssistantStart(data) {
 		return
 	}
 	l.lane.slots.Release(l.held - l.streamingWeight)
