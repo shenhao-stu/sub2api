@@ -1328,3 +1328,26 @@ func TestMessagesUnavailablePoolExclusion(t *testing.T) {
 		require.False(t, e.ExcludeFromRetry)
 	}
 }
+
+func TestAGYColdStartRetryBoundedPerPeer(t *testing.T) {
+	const failure = `{"type":"error","error":{"code":"gemini_native_worker_unavailable","type":"api_error","message":"busy","details":{"attempts":1,"upstream_code":"native_cli_unavailable","upstream_type":"native_cli_unavailable","upstream_status":503}}}`
+	seen := func(fs *FailoverState, id int64, body string, enabled bool) bool {
+		a := &service.Account{ID: id, Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey, Extra: map[string]any{"anthropic_passthrough": enabled}}
+		e := newTestFailoverErr(503, false, false)
+		e.ResponseBody = []byte(body)
+		u := &mockTempUnscheduler{}
+		fs.handleMessagesFailover(context.Background(), u, a, e)
+		require.Empty(t, u.calls)
+		return e.ExcludeFromRetry
+	}
+	fs := NewFailoverState(10, false)
+	require.False(t, seen(fs, 10, failure, true))
+	require.False(t, seen(fs, 11, failure, true))
+	require.True(t, seen(fs, 10, failure, true))
+	require.True(t, seen(fs, 11, failure, true))
+	require.Equal(t, FailoverExhausted, fs.HandleSelectionExhausted(context.Background()))
+	fs = NewFailoverState(10, false)
+	require.False(t, seen(fs, 10, failure, true))
+	require.False(t, seen(fs, 10, `{"type":"error","error":{"code":"gemini_native_worker_unavailable","type":"api_error"}}`, true))
+	require.False(t, seen(fs, 10, failure, false))
+}

@@ -209,6 +209,7 @@ type FailoverState struct {
 
 	// Native policy and profit exclusions remain ineligible for this request.
 	nonRetryableAccountIDs map[int64]struct{}
+	agyWorkerFailures      map[int64]struct{}
 	selectionRetryPending  bool
 	verifiedQuotaFallback  bool
 	// profitVetoCount 本次请求累计的利润否决次数，用于 maxProfitVetoAttempts 上限。
@@ -305,6 +306,17 @@ func (s *FailoverState) handleMessagesFailover(ctx context.Context, unscheduler 
 		// The peer refused admission or could not confirm its policy. Keep its exclusion
 		// through selection backoff without changing its eligibility for future requests.
 		failure.ExcludeFromRetry = true
+	}
+	// A cold AGY worker can spend two minutes starting its CLI. Allow one
+	// recovery attempt per relay, without blacklisting it for the next user.
+	if account.IsAnthropicAPIKeyPassthroughEnabled() && failure.AGYWorkerUnavailable() {
+		if s.agyWorkerFailures == nil {
+			s.agyWorkerFailures = make(map[int64]struct{})
+		}
+		if _, seen := s.agyWorkerFailures[account.ID]; seen {
+			failure.ExcludeFromRetry = true
+		}
+		s.agyWorkerFailures[account.ID] = struct{}{}
 	}
 	if isUndispatchedQuotaGuard(account.Platform, failure) {
 		s.verifiedQuotaFallback = true

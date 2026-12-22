@@ -653,3 +653,29 @@ func TestRateLimitService_HandleUpstreamModelNotFound_PoolModeCustomCodesUseMode
 	require.Len(t, repo.modelRateLimitCalls, 1)
 	require.Equal(t, upstreamModelNotFoundReason, repo.modelRateLimitCalls[0].reason)
 }
+
+func TestAGYCatalogMissOnlyFailsOverCurrentRequest(t *testing.T) {
+	const miss = `{"error":{"code":"gemini_model_unavailable","details":{"attempts":1,"upstream_status":404},"message":"请刷新模型目录","type":"not_found_error"},"type":"error"}`
+	const mapped = "ag-claude-opus-5-5-high"
+	for _, tc := range []struct {
+		name, model, body        string
+		passthrough, wantPersist bool
+	}{
+		{"temporary catalog", mapped, miss, true, false},
+		{"not passthrough", mapped, miss, false, true},
+		{"other model", "claude-opus-5-5", miss, true, true},
+		{"explicit model missing", mapped, `{"error":{"code":"model_not_found","message":"model not found"}}`, true, true},
+		{"explicit reason", mapped, `{"type":"error","error":{"code":"gemini_model_unavailable","type":"not_found_error","message":"unknown model","details":{"attempts":1,"upstream_status":404}}}`, true, true},
+		{"usage present", mapped, `{"type":"error","error":{"code":"gemini_model_unavailable","type":"not_found_error","message":"catalog","details":{"attempts":1,"upstream_status":404}},"usage":{"output_tokens":3}}`, true, true},
+		{"without native details", mapped, `{"type":"error","error":{"code":"gemini_model_unavailable","type":"not_found_error"}}`, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &modelNotFoundAccountRepoStub{}
+			svc := &RateLimitService{accountRepo: repo}
+			a := &Account{ID: 123, Platform: PlatformAnthropic, Type: AccountTypeAPIKey, Extra: map[string]any{"anthropic_passthrough": tc.passthrough}, Credentials: map[string]any{"model_mapping": map[string]any{"claude-opus-5-5": tc.model}}}
+			require.True(t, svc.HandleUpstreamError(context.Background(), a, http.StatusNotFound, http.Header{}, []byte(tc.body), "claude-opus-5-5"))
+			require.Equal(t, tc.wantPersist, len(repo.modelRateLimitCalls) > 0)
+			require.Zero(t, repo.tempCalls)
+		})
+	}
+}

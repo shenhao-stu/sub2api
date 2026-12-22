@@ -2799,16 +2799,20 @@ func (s *RateLimitService) HandleUpstreamModelNotFound(ctx context.Context, acco
 	if shouldSkipCodexPlanGatedImageModelCooldown(ctx, reason, requestedModel, modelKey) {
 		return true
 	}
-	if account.IsPoolMode() && !account.IsCustomErrorCodesEnabled() {
-		// Pool mode only skips the default cooldown. A temporary-unschedulable
-		// rule the admin configured explicitly still applies, matching the
-		// pool-mode branch of HandleUpstreamError.
+	// Fail over the current request, preserving explicit administrative rules.
+	// A transient AGY catalog failure cannot prove model absence for later requests.
+	skipCatalogMiss := reason == upstreamModelNotFoundReason && agyCatalogMiss(account, modelKey, responseBody)
+	if (account.IsPoolMode() || skipCatalogMiss) && !account.IsCustomErrorCodesEnabled() {
 		ruleCtx := withTempUnschedulableModel(ctx, []string{requestedModel})
 		if tempUnschedRulesApply(account, statusCode, responseBody, tempUnschedulableModel(ruleCtx, nil)) &&
 			s.tryTempUnschedulable(ruleCtx, account, statusCode, responseBody) {
 			return true
 		}
-		slog.Info("upstream_model_not_found_pool_mode_cooldown_skipped", "account_id", account.ID, "model", modelKey, "reason", reason)
+		event := "upstream_model_not_found_pool_mode_cooldown_skipped"
+		if skipCatalogMiss {
+			event = "agy_catalog_miss_cooldown_skipped"
+		}
+		slog.Info(event, "account_id", account.ID, "model", modelKey, "reason", reason)
 		return true
 	}
 	resetAt := time.Now().Add(cooldown)
