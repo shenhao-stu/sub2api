@@ -663,6 +663,7 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 	ccState.Model = originalModel
 	ccState.IncludeUsage = includeUsage
 
+	var counters geminiUsageCounters
 	var usage ClaudeUsage
 	var firstTokenMs *int
 	firstChunk := true
@@ -899,6 +900,9 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 						grounding.Observe(geminiResp)
 						if finishReason != "" && frameHasReceipt {
 							finalMeterSeen = true
+						}
+						if u := counters.observe(rawBytes); u != nil {
+							usage = *u
 						}
 
 						for _, part := range extractGeminiParts(geminiResp) {

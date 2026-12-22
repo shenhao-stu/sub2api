@@ -2623,7 +2623,7 @@ func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResult(account *Accoun
 		return false
 	}
 	// A price gate or a request-scoped safety refusal is not evidence of account health.
-	if len(observedErr) > 0 && (errors.Is(observedErr[0], errGrokRequestScoped) || (!success && errors.Is(observedErr[0], ErrModelPricingUnavailable))) {
+	if len(observedErr) > 0 && (errors.Is(observedErr[0], errGrokRequestScoped) || errors.Is(observedErr[0], errDeepSeekToolScoped) || (!success && errors.Is(observedErr[0], ErrModelPricingUnavailable))) {
 		return false
 	}
 	accountID := account.ID

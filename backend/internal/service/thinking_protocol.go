@@ -65,7 +65,7 @@ func ResolveThinkingProtocol(modelID string) ThinkingProtocol {
 		strings.HasPrefix(id, "moonshot-"),
 		strings.HasPrefix(id, "glm-"),
 		id == "k3",
-		id == "k3-256k":
+		id == "k3-256k", id == "k3.2-flash":
 		return ThinkingProtocolPassbackRequired
 	}
 	// MiniMax M 系列：走 https://api.minimax.io/anthropic 端点，

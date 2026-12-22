@@ -236,7 +236,7 @@ func DetectModelPlatform(model string) (string, bool) {
 	case normalized == "grok" || strings.HasPrefix(normalized, "grok-"):
 		return PlatformGrok, true
 	case normalized == "k3",
-		normalized == "k3-256k",
+		normalized == "k3-256k", normalized == "k3.2-flash",
 		strings.HasPrefix(normalized, "kimi-"),
 		strings.HasPrefix(normalized, "moonshot-"):
 		return PlatformKimi, true

@@ -21,7 +21,7 @@ import (
 
 func TestCompatibleImagesGeminiModels(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	for _, model := range []string{"gemini-2.5-flash-image", "gemini-2.5-flash-image-preview", "gemini-3-pro-image", "gemini-3.1-flash-image", "nano-banana-2", "nano-banana-pro"} {
+	for _, model := range []string{"gemini-2.5-flash-image", "gemini-2.5-flash-image-preview", "gemini-3-pro-image", "gemini-3.1-flash-image", "nano-banana-2", "nano-banana-pro", "nano-banana-3", "gemini-nano-banana-3"} {
 		t.Run(model, func(t *testing.T) {
 			body := []byte(fmt.Sprintf(`{"model":%q,"prompt":"draw"}`, model))
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -35,7 +35,7 @@ func TestCompatibleImagesGeminiModels(t *testing.T) {
 			require.False(t, isOpenAIImageGenerationModel(model), "compatible image IDs must not enter native Responses normalization")
 		})
 	}
-	for _, model := range []string{"gemini-2.5-pro", "gemini-2.5-flash", "gemini-3-pro-imageless", "unknown-image", "gpt-5.5", "nano-banana-pro-text", "nano-banana-unknown"} {
+	for _, model := range []string{"gemini-2.5-pro", "gemini-2.5-flash", "gemini-3-pro-imageless", "unknown-image", "gpt-5.5", "nano-banana-pro-text", "nano-banana-3-preview", "nano-banana-30", "nano-banana-unknown"} {
 		t.Run("reject_"+model, func(t *testing.T) {
 			body := []byte(fmt.Sprintf(`{"model":%q,"prompt":"draw"}`, model))
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -48,7 +48,7 @@ func TestCompatibleImagesGeminiModels(t *testing.T) {
 
 func TestCompatibleImagesForwardGemini(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	for _, kind := range []string{"generation", "json_edit", "multipart_edit", "composite_multipart_alias", "channel_mapping", "account_mapping", "nano_banana_2", "nano_banana_pro", "nano_banana_account_mapping"} {
+	for _, kind := range []string{"generation", "json_edit", "multipart_edit", "composite_multipart_alias", "channel_mapping", "account_mapping", "nano_banana_2", "nano_banana_pro", "nano_banana_3", "nano_banana_account_mapping"} {
 		t.Run(kind, func(t *testing.T) {
 			model := "gemini-3.1-flash-image"
 			endpoint := openAIImagesGenerationsEndpoint
@@ -60,6 +60,9 @@ func TestCompatibleImagesForwardGemini(t *testing.T) {
 			}
 			if kind == "nano_banana_pro" {
 				model = "nano-banana-pro"
+			}
+			if kind == "nano_banana_3" {
+				model = "nano-banana-3"
 			}
 			requestModel := model
 			if kind == "nano_banana_account_mapping" {
@@ -74,6 +77,9 @@ func TestCompatibleImagesForwardGemini(t *testing.T) {
 				credentials["model_mapping"] = map[string]any{requestModel: model}
 			}
 			body := []byte(fmt.Sprintf(`{"model":%q,"prompt":"draw","size":"1024x1024","custom_field":"preserved"}`, requestModel))
+			if kind == "nano_banana_3" {
+				body = []byte(`{"model":"nano-banana-3","prompt":"draw","n":1,"size":"1024x1024","user":"preserved"}`)
+			}
 			if kind == "json_edit" {
 				endpoint = openAIImagesEditsEndpoint
 				body = []byte(fmt.Sprintf(`{"model":%q,"prompt":"draw","images":[{"image_url":"https://source.example/input.png"}],"custom_field":"preserved"}`, model))
@@ -132,7 +138,11 @@ func TestCompatibleImagesForwardGemini(t *testing.T) {
 				require.Equal(t, "original-image-bytes", string(data))
 			} else {
 				require.Equal(t, model, gjson.GetBytes(upstream.lastBody, "model").String())
-				require.Equal(t, "preserved", gjson.GetBytes(upstream.lastBody, "custom_field").String())
+				if kind == "nano_banana_3" {
+					require.Equal(t, "preserved", gjson.GetBytes(upstream.lastBody, "user").String())
+				} else {
+					require.Equal(t, "preserved", gjson.GetBytes(upstream.lastBody, "custom_field").String())
+				}
 			}
 		})
 	}
@@ -159,5 +169,31 @@ func TestCompatibleImagesNativeAccountsRejectGeminiBeforeForwarding(t *testing.T
 				})
 			}
 		}
+	}
+}
+
+func TestNano3Admission(t *testing.T) {
+	for _, entry := range []struct {
+		field string
+		valid bool
+	}{
+		{`"size":"1024x1024","n":1,"response_format":"b64_json"`, true},
+		{`"size":"2048x2048"`, true}, {`"size":"4096x4096"`, true}, {`"stream":false`, true},
+		{`"size":"8192x8192"`, false}, {`"size":"8K"`, false}, {`"size":"2048x2048","size":"8192x8192"`, false},
+		{`"n":1.2`, false}, {`"n":2`, false}, {`"n":1,"n":2`, false}, {`"image_size":"8K"`, false},
+		{`"generationConfig":{"imageConfig":{"imageSize":"8K"}}`, false}, {`"stream":true`, false},
+	} {
+		t.Run(entry.field, func(t *testing.T) {
+			body := []byte(`{"model":"nano-banana-3","prompt":"boat",` + entry.field + `}`)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, openAIImagesGenerationsEndpoint, bytes.NewReader(body))
+			req, err := (&OpenAIGatewayService{}).ParseOpenAIImagesRequest(c, body)
+			if entry.valid {
+				require.NoError(t, err)
+				require.Equal(t, OpenAIImagesCapabilityAPIKey, req.RequiredCapability)
+			} else {
+				require.Error(t, err)
+			}
+		})
 	}
 }

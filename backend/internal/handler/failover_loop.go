@@ -252,6 +252,19 @@ func (s *FailoverState) ForceCacheBillingFor(accountID int64) bool {
 	return s.boundAccountID == 0 || accountID != s.boundAccountID
 }
 
+// forceCacheForMessages keeps the live SSE meter, the wire_final receipt and
+// the debit on the same input buckets. A trusted relay settles passthrough
+// streams from the provider frames, which do not include a switch discount.
+// Only the authenticated affinity middleware can establish this context.
+// Other clients and buffered responses retain their existing policy.
+func (s *FailoverState) forceCacheForMessages(ctx context.Context, account *service.Account, stream bool) bool {
+	if !s.ForceCacheBillingFor(account.ID) {
+		return false
+	}
+	return !(stream && account.IsAnthropicAPIKeyPassthroughEnabled() &&
+		len(service.AccountAffinityTagsFromContext(ctx)) == 1)
+}
+
 // RecordProfitVeto 记录一次分组利润门终检否决：把账号加入排除列表（同时登记到
 // 利润否决集，使其不被 503 退避分支清掉）并递增否决计数。
 //
