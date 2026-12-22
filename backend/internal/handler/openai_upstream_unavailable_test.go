@@ -45,7 +45,9 @@ func TestOpenAIUpstreamUnavailable_FailoverKeepsStatusAndRootCause(t *testing.T)
 					}
 				} else {
 					require.Equal(t, http.StatusServiceUnavailable, rec.Code)
-					require.Equal(t, "60", rec.Header().Get("Retry-After"))
+					// Only explicit rate limits carry upstream delays. A temporary
+					// pool outage must not force a fixed client-side sleep.
+					require.NotContains(t, rec.Result().Header, "Retry-After")
 				}
 				require.Equal(t, "upstream_unavailable", gjson.Get(body, prefix+"type").String())
 				require.Equal(t, "No eligible upstream account is available", gjson.Get(body, prefix+"message").String())
@@ -53,6 +55,22 @@ func TestOpenAIUpstreamUnavailable_FailoverKeepsStatusAndRootCause(t *testing.T)
 				require.NotContains(t, body, `"usage"`)
 			})
 		}
+	}
+}
+
+func TestOpenAIUpstreamUnavailable_RetryAfterOnlyForRateLimits(t *testing.T) {
+	h := &OpenAIGatewayHandler{}
+	for _, path := range []string{"/v1/responses", "/v1/responses/compact", "/v1/chat/completions"} {
+		t.Run(path, func(t *testing.T) {
+			c, rec := newGinContextForEndpoint(t, path)
+			h.handleFailoverExhausted(c, &service.UpstreamFailoverError{
+				StatusCode:      http.StatusTooManyRequests,
+				ResponseHeaders: http.Header{"Retry-After": {"60"}},
+				ResponseBody:    []byte(`{"error":{"type":"rate_limit_error","message":"Rate limit exceeded"}}`),
+			}, false)
+			require.Equal(t, http.StatusTooManyRequests, rec.Code)
+			require.Equal(t, "60", rec.Result().Header.Get("Retry-After"))
+		})
 	}
 }
 
