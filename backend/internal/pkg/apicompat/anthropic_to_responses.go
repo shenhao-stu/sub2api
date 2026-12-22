@@ -36,7 +36,7 @@ func AnthropicToResponsesWithOptions(req *AnthropicRequest, options AnthropicToR
 			return nil, err
 		}
 	}
-	input, err := convertAnthropicToResponsesInput(req.System, req.Messages)
+	input, err := convertAnthropicToResponsesInput(req.System, req.Messages, readsDocuments(req.Model))
 	if err != nil {
 		return nil, err
 	}
@@ -144,7 +144,7 @@ func convertAnthropicToolChoiceToResponses(raw json.RawMessage, tools []Anthropi
 
 // convertAnthropicToResponsesInput builds the Responses API input items array
 // from the Anthropic system field and message list.
-func convertAnthropicToResponsesInput(system json.RawMessage, msgs []AnthropicMessage) ([]ResponsesInputItem, error) {
+func convertAnthropicToResponsesInput(system json.RawMessage, msgs []AnthropicMessage, documents bool) ([]ResponsesInputItem, error) {
 	var out []ResponsesInputItem
 
 	// System prompt → developer role input item. ChatGPT Codex SSE behaves like
@@ -166,7 +166,7 @@ func convertAnthropicToResponsesInput(system json.RawMessage, msgs []AnthropicMe
 	}
 
 	for _, m := range msgs {
-		items, err := anthropicMsgToResponsesItems(m)
+		items, err := anthropicMsgToResponsesItems(m, documents)
 		if err != nil {
 			return nil, err
 		}
@@ -205,21 +205,21 @@ func isAnthropicBillingHeaderText(text string) bool {
 
 // anthropicMsgToResponsesItems converts a single Anthropic message into one
 // or more Responses API input items.
-func anthropicMsgToResponsesItems(m AnthropicMessage) ([]ResponsesInputItem, error) {
+func anthropicMsgToResponsesItems(m AnthropicMessage, documents bool) ([]ResponsesInputItem, error) {
 	switch m.Role {
 	case "user":
-		return anthropicUserToResponses(m.Content)
+		return anthropicUserToResponses(m.Content, documents)
 	case "assistant":
 		return anthropicAssistantToResponses(m.Content)
 	default:
-		return anthropicUserToResponses(m.Content)
+		return anthropicUserToResponses(m.Content, documents)
 	}
 }
 
 // anthropicUserToResponses handles an Anthropic user message. Content can be a
 // plain string or an array of blocks. tool_result blocks are extracted into
 // function_call_output items. Image blocks are converted to input_image parts.
-func anthropicUserToResponses(raw json.RawMessage) ([]ResponsesInputItem, error) {
+func anthropicUserToResponses(raw json.RawMessage, documents bool) ([]ResponsesInputItem, error) {
 	// Try plain string.
 	var s string
 	if err := json.Unmarshal(raw, &s); err == nil {
@@ -246,7 +246,7 @@ func anthropicUserToResponses(raw json.RawMessage) ([]ResponsesInputItem, error)
 		if b.Type != "tool_result" {
 			continue
 		}
-		outputText, imageParts := convertToolResultOutput(b)
+		outputText, imageParts := convertToolResultOutput(b, documents)
 		out = append(out, ResponsesInputItem{
 			Type:   "function_call_output",
 			CallID: toResponsesCallID(b.ToolUseID),
@@ -267,6 +267,10 @@ func anthropicUserToResponses(raw json.RawMessage) ([]ResponsesInputItem, error)
 		case "image":
 			if uri := anthropicImageToDataURI(b.Source); uri != "" {
 				parts = append(parts, ResponsesContentPart{Type: "input_image", ImageURL: uri})
+			}
+		case "document":
+			if documents {
+				parts = append(parts, anthropicDocumentParts(b.Source)...)
 			}
 		}
 	}
@@ -383,6 +387,63 @@ func fromResponsesCallID(id string) string {
 	return id
 }
 
+// readsDocuments tells whether the upstream of a model takes files in a
+// Responses request. Gemini does. Elsewhere documents are left out as before:
+// what the GPT upstreams answer to them has not been measured.
+func readsDocuments(model string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(model)), "gemini-")
+}
+
+// anthropicDocumentParts converts the source of a document block. A document
+// made of blocks or plain text becomes those; a file goes along inline.
+func anthropicDocumentParts(src *AnthropicImageSource) []ResponsesContentPart {
+	if src == nil {
+		return nil
+	}
+	switch src.Type {
+	case "text":
+		if src.Data != "" {
+			return []ResponsesContentPart{{Type: "input_text", Text: src.Data}}
+		}
+	case "content":
+		var text string
+		if json.Unmarshal(src.Content, &text) == nil {
+			if text != "" {
+				return []ResponsesContentPart{{Type: "input_text", Text: text}}
+			}
+			return nil
+		}
+		var blocks []AnthropicContentBlock
+		if json.Unmarshal(src.Content, &blocks) != nil {
+			return nil
+		}
+		var parts []ResponsesContentPart
+		for _, b := range blocks {
+			if b.Type == "text" && b.Text != "" {
+				parts = append(parts, ResponsesContentPart{Type: "input_text", Text: b.Text})
+			} else if b.Type == "image" {
+				if uri := anthropicImageToDataURI(b.Source); uri != "" {
+					parts = append(parts, ResponsesContentPart{Type: "input_image", ImageURL: uri})
+				}
+			}
+		}
+		return parts
+	case "url":
+		if src.URL != "" {
+			return []ResponsesContentPart{{Type: "input_text", Text: "[Attached document: " + src.URL + "]"}}
+		}
+	default:
+		if src.Data != "" {
+			mediaType := src.MediaType
+			if mediaType == "" {
+				mediaType = "application/octet-stream" // told by its bytes further on
+			}
+			return []ResponsesContentPart{{Type: "input_file", FileData: "data:" + mediaType + ";base64," + src.Data}}
+		}
+	}
+	return nil
+}
+
 // anthropicImageToDataURI returns a URL source unchanged or encodes base64 data
 // as a data URI. Returns "" if the source is nil or has no image data.
 func anthropicImageToDataURI(src *AnthropicImageSource) string {
@@ -406,7 +467,7 @@ func anthropicImageToDataURI(src *AnthropicImageSource) string {
 // block. Returns the text as a string for the function_call_output Output
 // field, plus any image parts that must be sent in a separate user message
 // (the Responses API output field only accepts strings).
-func convertToolResultOutput(b AnthropicContentBlock) (string, []ResponsesContentPart) {
+func convertToolResultOutput(b AnthropicContentBlock, documents bool) (string, []ResponsesContentPart) {
 	if len(b.Content) == 0 {
 		return "(empty)", nil
 	}
@@ -438,6 +499,10 @@ func convertToolResultOutput(b AnthropicContentBlock) (string, []ResponsesConten
 		case "image":
 			if uri := anthropicImageToDataURI(ib.Source); uri != "" {
 				imageParts = append(imageParts, ResponsesContentPart{Type: "input_image", ImageURL: uri})
+			}
+		case "document":
+			if documents {
+				imageParts = append(imageParts, anthropicDocumentParts(ib.Source)...)
 			}
 		}
 	}
