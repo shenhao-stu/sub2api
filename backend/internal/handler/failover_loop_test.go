@@ -1292,3 +1292,39 @@ func TestTransitStreamMeterSwitch(t *testing.T) {
 	a.ID = 11
 	require.False(t, fs.forceCacheForMessages(trusted, a, true))
 }
+
+func TestMessagesUnavailablePoolExclusion(t *testing.T) {
+	const body = `{"error":{"type":"api_error","message":"No available accounts for this request. Please retry later."},"type":"error"}`
+	peer := &service.Account{ID: 11, Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey}
+	for _, pool := range []bool{false, true} {
+		fs := NewFailoverState(10, false)
+		peer.Credentials = map[string]any{"pool_mode": pool}
+		u := &mockTempUnscheduler{}
+		e := newTestFailoverErr(503, pool, false)
+		e.ResponseBody = []byte(body)
+		e.ResponseHeaders = http.Header{"Retry-After": {"30"}}
+		require.Equal(t, FailoverContinue, fs.handleMessagesFailover(context.Background(), u, peer, e))
+		require.Contains(t, fs.FailedAccountIDs, peer.ID)
+		require.True(t, e.ExcludeFromRetry)
+		require.Empty(t, fs.SameAccountRetryCount)
+		require.Empty(t, u.calls)
+		require.Equal(t, FailoverExhausted, fs.HandleSelectionExhausted(context.Background()))
+		require.Equal(t, "30", fs.LastFailoverErr.ResponseHeaders.Get("Retry-After"))
+		require.True(t, NewFailoverState(10, false).isInitialSelection())
+	}
+	for _, tc := range []struct {
+		status int
+		body   string
+	}{
+		{429, body}, {502, body}, {503, `{"error":{"type":"api_error","message":"busy"}}`},
+		{503, `{"error":{"type":"api_error","message":"No available accounts for this request. Please retry later."},"usage":{"input_tokens":14}}`},
+		{503, `{"error":{"type":"api_error","message":"No available accounts for this request. Please retry later.","message":"other"}}`},
+		{503, `{"message":"No available accounts for this request. Please retry later."}`},
+	} {
+		fs := NewFailoverState(10, false)
+		e := newTestFailoverErr(tc.status, false, false)
+		e.ResponseBody = []byte(tc.body)
+		fs.handleMessagesFailover(context.Background(), &mockTempUnscheduler{}, peer, e)
+		require.False(t, e.ExcludeFromRetry)
+	}
+}

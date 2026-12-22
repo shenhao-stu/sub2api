@@ -301,8 +301,8 @@ func (s *FailoverState) allExclusionsAreNonRetryable() bool {
 }
 
 func (s *FailoverState) handleMessagesFailover(ctx context.Context, unscheduler TempUnscheduler, account *service.Account, failure *service.UpstreamFailoverError) FailoverAction {
-	if account.Platform == service.PlatformAnthropic && account.Type == service.AccountTypeAPIKey && failure.NativePolicyNotReady() {
-		// The same peer cannot confirm its policy for this attempt. Keep its exclusion
+	if account.Platform == service.PlatformAnthropic && account.Type == service.AccountTypeAPIKey && (failure.NativePolicyNotReady() || failure.PoolUnavailable()) {
+		// The peer refused admission or could not confirm its policy. Keep its exclusion
 		// through selection backoff without changing its eligibility for future requests.
 		failure.ExcludeFromRetry = true
 	}

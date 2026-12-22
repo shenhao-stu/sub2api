@@ -142,3 +142,22 @@ func (s *GatewayService) handleSessionAdmissionResponse(c *gin.Context, account 
 	result, err := s.handleRequestRejectionBody(c, account, resp, body, parseClaudeUsageFromResponseBody(body), model, upstreamModel, stream, start, fields)
 	return result, err, true
 }
+
+// PoolUnavailable reports an explicit admission refusal from a provider pool.
+// Do not treat a generic 503, a partial stream or a tool error as this refusal.
+func (e *UpstreamFailoverError) PoolUnavailable() bool {
+	if e == nil || e.StatusCode != http.StatusServiceUnavailable || len(e.ResponseBody) >= sessionAdmissionBodyLimit || e.StreamFailedFrame != nil {
+		return false
+	}
+	root, ok := receiptObject(e.ResponseBody)
+	if !ok || !onlyPoolWindowFields(root, "error", "type") {
+		return false
+	}
+	if typ, exists := root["type"]; exists && string(typ) != `"error"` {
+		return false
+	}
+	fields, ok := receiptObject(root["error"])
+	return ok && onlyPoolWindowFields(fields, "type", "message") &&
+		string(fields["type"]) == `"api_error"` &&
+		string(fields["message"]) == `"No available accounts for this request. Please retry later."`
+}
