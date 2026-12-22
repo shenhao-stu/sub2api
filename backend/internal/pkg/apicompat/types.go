@@ -70,7 +70,7 @@ type AnthropicContentBlock struct {
 	Signature string `json:"signature,omitempty"`
 	Data      string `json:"data,omitempty"` // redacted_thinking
 
-	// type=image
+	// type=image, type=document
 	Source *AnthropicImageSource `json:"source,omitempty"`
 
 	// type=tool_use
@@ -110,12 +110,14 @@ func (b AnthropicContentBlock) MarshalJSON() ([]byte, error) {
 	}
 }
 
-// AnthropicImageSource describes the source data for an image content block.
+// AnthropicImageSource describes the source data for an image or document
+// content block.
 type AnthropicImageSource struct {
-	Type      string `json:"type"` // "base64" or "url"
-	MediaType string `json:"media_type,omitempty"`
-	Data      string `json:"data,omitempty"`
-	URL       string `json:"url,omitempty"`
+	Type      string          `json:"type"` // "base64" or "url"; documents also "text" and "content"
+	MediaType string          `json:"media_type,omitempty"`
+	Data      string          `json:"data,omitempty"`
+	URL       string          `json:"url,omitempty"`
+	Content   json.RawMessage `json:"content,omitempty"` // type=content: string or []AnthropicContentBlock
 }
 
 // AnthropicTool describes a tool available to the model.
