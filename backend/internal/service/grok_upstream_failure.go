@@ -39,10 +39,11 @@ const (
 // Cooldown is the policy bound; transient failures use the shared streak
 // state to decide whether and how long to pause the account/model pair.
 type GrokUpstreamFailureDecision struct {
-	Class          GrokUpstreamFailureClass
-	Model          string
-	Cooldown       time.Duration
-	ShouldCooldown bool
+	standbyHTTPFloor time.Duration // set by the HTTP handler only
+	Class            GrokUpstreamFailureClass
+	Model            string
+	Cooldown         time.Duration
+	ShouldCooldown   bool
 	// ShouldFailover recommends trying another account before writing a
 	// terminal response (pre-commit only). Content-policy rejections are
 	// handled separately and never reach this classifier for failover.
@@ -597,12 +598,13 @@ func (s *OpenAIGatewayService) applyGrokUpstreamFailureDecision(
 		// Keep the historical 402/payment reason for ops UI + regression tests.
 		reason = "grok payment required"
 	case GrokFailureEmptyUpstream, GrokFailureServer:
-		coolGrokTextStandby(account, decision.Model)
-		transient := s.recordOpenAIAccountModelTransientFailure(account, decision.Model, time.Now())
+		now := time.Now()
+		transient := s.recordOpenAIAccountModelTransientFailure(account, decision.Model, now)
+		wait := applyGrokStandbyBackoff(account, decision, transient, now)
 		if transient.FailureStreak > 0 {
 			slog.Warn("grok_model_transient_state", "account_id", account.ID,
 				"model", decision.Model, "failure_streak", transient.FailureStreak,
-				"cooldown_ms", transient.Cooldown.Milliseconds())
+				"cooldown_ms", wait.Milliseconds())
 		}
 		return true
 	case GrokFailureModelCapacity:

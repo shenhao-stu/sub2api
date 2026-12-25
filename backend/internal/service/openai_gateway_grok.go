@@ -234,7 +234,7 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 			return nil, fmt.Errorf("grok request input type rejected: %s", upstreamMsg)
 		}
 		errCtx := withGrokTeamRateLimitModel(ctx, upstreamModel)
-		s.handleGrokAccountUpstreamError(errCtx, account, resp.StatusCode, resp.Header, respBody)
+		s.handleGrokUnmeteredTextHTTPError(errCtx, account, resp.StatusCode, resp.Header, respBody)
 		if s.shouldFailoverGrokUpstreamError(resp.StatusCode, respBody) {
 			retryable, retryDelay, retryDeadline, retryMax := grokSameAccountRetryMetadata(account, resp.StatusCode, respBody)
 			return nil, &UpstreamFailoverError{
@@ -2208,6 +2208,16 @@ func persistGrokTransientModelCooldown(account *Account, decision GrokUpstreamFa
 }
 
 func (s *OpenAIGatewayService) handleGrokAccountUpstreamError(ctx context.Context, account *Account, statusCode int, headers http.Header, responseBody []byte) {
+	s.handleGrokFailure(ctx, account, statusCode, headers, responseBody, false)
+}
+
+// Only the text HTTP paths that already ruled out a metered error may
+// shorten an isolated standby pause. Stream terminals and WS keep their policy.
+func (s *OpenAIGatewayService) handleGrokUnmeteredTextHTTPError(ctx context.Context, account *Account, statusCode int, headers http.Header, responseBody []byte) {
+	s.handleGrokFailure(ctx, account, statusCode, headers, responseBody, true)
+}
+
+func (s *OpenAIGatewayService) handleGrokFailure(ctx context.Context, account *Account, statusCode int, headers http.Header, responseBody []byte, unmeteredTextHTTP bool) {
 	if statusCode == http.StatusRequestEntityTooLarge || xai.IsCLIOutdatedRejection(statusCode, responseBody) {
 		return
 	}
@@ -2250,6 +2260,10 @@ func (s *OpenAIGatewayService) handleGrokAccountUpstreamError(ctx context.Contex
 					s.rateLimitGrok(ctx, account, resetAt)
 					return
 				}
+			}
+			if unmeteredTextHTTP && decision.Class == GrokFailureServer && account.grokTextStandby() {
+				reset, observed := observedGrokRateLimitResetAt(snapshot, now)
+				decision.standbyHTTPFloor = grokStandbyHTTPFloor(statusCode, headers, now, reset, observed)
 			}
 			if s.applyGrokUpstreamFailureDecision(ctx, account, decision) {
 				return

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -111,4 +112,133 @@ func TestGrokTextStandbyAdminUpdate(t *testing.T) {
 	extra, err = normalizeGrokMediaEligibilityUpdateExtra(a, &UpdateAccountInput{Extra: map[string]any{GrokTextStandbyMaxRateKey: nil}}, extra)
 	require.NoError(t, err)
 	require.NotContains(t, extra, GrokTextStandbyMaxRateKey)
+}
+
+func TestGrokTextStandbyHTTPBackoff(t *testing.T) {
+	a := testGrokStandby(.14, time.Minute)
+	a.ID = 982308
+	ctx := withGrokTeamRateLimitModel(context.Background(), "grok-4.7")
+	svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig()}
+	key := grokModelQuotaBlockKey(a.ID, "grok-4.7")
+	clearBlock := func() {
+		globalGrokModelQuotaBlocks.mu.Lock()
+		delete(globalGrokModelQuotaBlocks.items, key)
+		globalGrokModelQuotaBlocks.mu.Unlock()
+	}
+	t.Cleanup(clearBlock)
+	fail := func(status int, headers http.Header, want time.Duration) {
+		t.Helper()
+		start := time.Now()
+		svc.handleGrokUnmeteredTextHTTPError(ctx, a, status, headers, []byte("upstream temporarily unavailable"))
+		globalGrokModelQuotaBlocks.mu.Lock()
+		until := globalGrokModelQuotaBlocks.items[key].Until
+		globalGrokModelQuotaBlocks.mu.Unlock()
+		require.WithinDuration(t, start.Add(want), until, time.Second)
+		require.False(t, isGrokModelQuotaBlocked(a.ID, "grok-4.6", start))
+		require.Nil(t, a.RateLimitResetAt)
+	}
+	for i, d := range []time.Duration{2 * time.Second, 10 * time.Second, time.Minute, time.Minute} {
+		clearBlock() // simulate expiry without disturbing the consecutive failure count
+		fail([]int{502, 503, 504, 502}[i], http.Header{}, d)
+	}
+	clearBlock()
+	svc.ReportOpenAIAccountScheduleResult(a, "grok-4.7", true, nil)
+	fail(502, http.Header{}, 2*time.Second)
+	clearBlock()
+	fail(502, http.Header{"Retry-After": {"120"}}, 2*time.Minute)
+	svc.ReportOpenAIAccountScheduleResult(a, "grok-4.7", true, nil)
+	fail(502, http.Header{}, 2*time.Minute) // a shorter block cannot win
+	clearBlock()
+	fail(503, http.Header{"Retry-After": {"invalid"}}, time.Minute)
+	clearBlock()
+	svc.ReportOpenAIAccountScheduleResult(a, "grok-4.7", true, nil)
+	fail(500, http.Header{}, time.Minute)
+	clearBlock()
+	fail(502, nil, time.Minute)
+	clearBlock()
+	svc.ReportOpenAIAccountScheduleResult(a, "grok-4.7", true, nil)
+	svc.handleGrokAccountUpstreamError(ctx, a, 502, http.Header{}, []byte("temporarily unavailable"))
+	require.True(t, isGrokModelQuotaBlocked(a.ID, "grok-4.7", time.Now().Add(55*time.Second)))
+	clearBlock()
+	a.Type = AccountTypeOAuth
+	svc.handleGrokUnmeteredTextHTTPError(ctx, a, 502, http.Header{}, []byte("unavailable"))
+	require.False(t, isGrokModelQuotaBlocked(a.ID, "grok-4.7", time.Now()))
+}
+
+func TestGrokTextStandbyHTTPBurst(t *testing.T) {
+	a := testGrokStandby(.14, time.Minute)
+	a.ID = 982309
+	a.Credentials["model_mapping"].(map[string]any)["grok-4.7-latest"] = "grok-4.7"
+	svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig()}
+	now := time.Now()
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			svc.handleGrokUnmeteredTextHTTPError(withGrokTeamRateLimitModel(context.Background(), "grok-4.7"), a, 502, http.Header{}, []byte("temporarily unavailable"))
+		}()
+	}
+	wg.Wait()
+	for _, m := range []string{"grok-4.7", "grok-4.7-latest"} {
+		require.Empty(t, filterGrokModelQuotaBlockedAccounts([]Account{*a}, m, now.Add(55*time.Second)))
+	}
+	require.Len(t, filterGrokModelQuotaBlockedAccounts([]Account{*a}, "grok-4.6", now), 1)
+	require.False(t, isGrokModelQuotaBlocked(a.ID, "grok-4.7", now.Add(65*time.Second)))
+}
+
+func TestGrokTextStandbyTimingHints(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	date := now.Add(3 * time.Minute).Format(http.TimeFormat)
+	require.Equal(t, 3*time.Minute, grokStandbyHTTPFloor(503, http.Header{"Retry-After": {date}}, now, time.Time{}, false))
+	require.Equal(t, 4*time.Minute, grokStandbyHTTPFloor(503, http.Header{"Retry-After": {"30"}}, now, now.Add(4*time.Minute), true))
+	require.Equal(t, time.Minute, grokStandbyHTTPFloor(504, http.Header{"Retry-After": {"4"}}, now, time.Time{}, false))
+	for _, code := range []int{200, 400, 401, 402, 403, 429, 500, 501, 505} {
+		require.Zero(t, grokStandbyHTTPFloor(code, http.Header{}, now, time.Time{}, false))
+	}
+	for _, msg := range []string{"overloaded", "rate limit", "empty model output", "used all free usage for model grok-4.7"} {
+		require.NotEqual(t, GrokFailureServer, classifyGrokUpstreamFailure(503, []byte(msg), "grok-4.7").Class)
+	}
+}
+
+func TestGrokTextStandbyResponsesBillingBoundary(t *testing.T) {
+	for i, tc := range []struct {
+		body    string
+		metered bool
+	}{
+		{`{"error":{"message":"Upstream service temporarily unavailable","type":"upstream_error"}}`, false},
+		{`{"error":{"message":"Upstream service temporarily unavailable","type":"upstream_error"},"usage":{"input_tokens":100,"output_tokens":7}}`, true},
+	} {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		upstream := &httpUpstreamRecorder{responses: []*http.Response{{
+			StatusCode: 502, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(tc.body)),
+		}}}
+		svc := &OpenAIGatewayService{httpUpstream: upstream, cfg: rawChatCompletionsTestConfig()}
+		a := testGrokStandby(.14, time.Minute)
+		a.ID = int64(982311 + i)
+		a.Credentials["api_key"] = "test-only"
+		a.Credentials["base_url"] = "https://api.x.ai/v1"
+		res, err := svc.forwardGrokResponses(c.Request.Context(), c, a, []byte(`{"model":"grok-4.7","input":"test","stream":true}`), "grok-4.7", true, time.Now())
+		require.Error(t, err)
+		require.Len(t, upstream.requests, 1)
+		var failover *UpstreamFailoverError
+		now := time.Now()
+		require.True(t, isGrokModelQuotaBlocked(a.ID, "grok-4.7", now))
+		if tc.metered {
+			require.False(t, errors.As(err, &failover))
+			require.NotNil(t, res)
+			require.Equal(t, 100, res.Usage.InputTokens)
+			require.Equal(t, 7, res.Usage.OutputTokens)
+			require.True(t, isGrokModelQuotaBlocked(a.ID, "grok-4.7", now.Add(55*time.Second)))
+		} else {
+			require.ErrorAs(t, err, &failover)
+			require.False(t, failover.RetryableOnSameAccount)
+			require.Nil(t, res)
+			require.Empty(t, recorder.Body.String())
+			require.False(t, isGrokModelQuotaBlocked(a.ID, "grok-4.7", now.Add(3*time.Second)))
+		}
+		require.False(t, isGrokModelQuotaBlocked(a.ID, "grok-4.7", now.Add(61*time.Second)))
+	}
 }
