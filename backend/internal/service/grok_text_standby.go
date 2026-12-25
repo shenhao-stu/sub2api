@@ -2,6 +2,8 @@ package service
 
 import (
 	"math"
+	"net/http"
+	"strings"
 	"time"
 )
 
@@ -36,4 +38,42 @@ func coolGrokTextStandby(a *Account, model string) {
 	if a.grokTextStandby() {
 		markGrokModelTransientBlock(a.ID, model, time.Now().Add(time.Minute))
 	}
+}
+
+// Shorten only isolated wire-level gateway errors for metered Grok text.
+// A synthetic stream terminal has nil headers. Keep the existing minute for
+// truncation, unclassified failures and persistent supplier outages.
+func grokStandbyHTTPFloor(status int, h http.Header, now, reset time.Time, observed bool) time.Duration {
+	if h == nil || (status != http.StatusBadGateway && status != http.StatusServiceUnavailable && status != http.StatusGatewayTimeout) {
+		return 0
+	}
+	if observed || strings.TrimSpace(h.Get("Retry-After")) != "" {
+		delay, _ := parseRetryAfterDelay(now, h)
+		if reset.After(now.Add(delay)) {
+			delay = reset.Sub(now)
+		}
+		if delay < time.Minute {
+			return time.Minute
+		}
+		return delay
+	}
+	return 2 * time.Second
+}
+
+func applyGrokStandbyBackoff(a *Account, d GrokUpstreamFailureDecision, failure openAIAccountModelTransientDecision, now time.Time) time.Duration {
+	if !a.grokTextStandby() {
+		return failure.Cooldown
+	}
+	wait := time.Minute
+	if d.Class == GrokFailureServer && d.standbyHTTPFloor > 0 && strings.HasPrefix(strings.ToLower(d.Model), "grok-4.") {
+		if failure.FailureStreak == 1 || failure.FailureStreak == 2 {
+			wait = failure.Cooldown
+		}
+		if d.standbyHTTPFloor > wait {
+			wait = d.standbyHTTPFloor
+		}
+	}
+	wait = min(wait, grokModelQuotaBlockMaxTTL)
+	markGrokModelQuotaBlock(a.ID, d.Model, now.Add(wait))
+	return wait
 }
