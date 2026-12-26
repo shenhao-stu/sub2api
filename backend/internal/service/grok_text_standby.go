@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/tidwall/gjson"
 )
 
 // GrokTextStandbyMaxRateKey opts a metered Grok API key into a supplier
@@ -89,4 +91,37 @@ func applyGrokStandbyBackoff(a *Account, d GrokUpstreamFailureDecision, failure 
 	wait = min(wait, grokModelQuotaBlockMaxTTL)
 	markGrokModelQuotaBlock(a.ID, d.Model, now.Add(wait))
 	return wait
+}
+
+// A metered standby can wrap a single rejected Chat request in HTTP 502.
+// This says nothing about whether the next conversation is admissible. Do
+// not guess an inner status, retry on another account, or treat this as usage
+// evidence. The caller already handled responses carrying a real meter.
+func grokStandbyChatRejected(a *Account, model string, status int, h http.Header, body []byte, complete bool) bool {
+	if !complete || status != http.StatusBadGateway || !a.grokTextStandby() ||
+		!strings.HasPrefix(strings.ToLower(model), "grok-4.") || h == nil || h.Get("Retry-After") != "" ||
+		!gjson.ValidBytes(body) || strings.TrimSpace(extractUpstreamErrorMessage(body)) != openAIUpstreamClientErrorFallbackMessage {
+		return false
+	}
+	for _, path := range []string{"usage", "error.usage", "response.usage", "response", "choices", "output"} {
+		if gjson.GetBytes(body, path).Exists() {
+			return false
+		}
+	}
+	for _, path := range []string{"error.code", "error.type", "type", "code"} {
+		switch gjson.GetBytes(body, path).String() {
+		case "", "error", "upstream_error", "invalid_request_error", "api_error", "bad_gateway", "502":
+		default:
+			return false
+		}
+	}
+	for _, path := range []string{"status_code", "error.status_code", "status", "error.status"} {
+		v := gjson.GetBytes(body, path)
+		if v.Exists() && v.Int() != http.StatusBadGateway {
+			return false
+		}
+	}
+	now := time.Now()
+	_, hint := observedGrokRateLimitResetAt(parseGrokQuotaSnapshot(h, status, now), now)
+	return !hint && classifyGrokUpstreamFailure(status, body, model).Class == GrokFailureServer
 }

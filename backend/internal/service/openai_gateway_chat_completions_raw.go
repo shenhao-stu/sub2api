@@ -278,15 +278,17 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 
 	// 7. Handle error response with failover
 	if resp.StatusCode >= 400 {
-		respBody, upstreamMsg := s.readOpenAIUpstreamError(resp)
+		respBody, upstreamMsg, complete := s.readOpenAIUpstreamErrorWithCompleteness(resp)
 		if result, meteredErr := s.handleMeteredOpenAIHTTPError(ctx, c, account, resp, respBody, upstreamBody, originalModel, billingModel, upstreamModel, clientStream, startTime); result != nil {
 			observeChatHTTPErrorReceipt(c, respBody, resp.StatusCode, result)
 			return result, meteredErr
 		}
 
 		if account.Platform == PlatformGrok {
+			rejected := grokStandbyChatRejected(account, upstreamModel, resp.StatusCode, resp.Header, respBody, complete)
+			failover := !rejected && s.shouldFailoverGrokUpstreamError(resp.StatusCode, respBody)
 			kind := "http_error"
-			if s.shouldFailoverGrokUpstreamError(resp.StatusCode, respBody) {
+			if failover {
 				kind = "failover"
 			}
 			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
@@ -300,8 +302,13 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 				Kind:               kind,
 				Message:            upstreamMsg,
 			})
+			if rejected {
+				setOpsUpstreamError(c, resp.StatusCode, openAIUpstreamClientErrorFallbackMessage, "")
+				writeOpenAIErrorFields(c, openAIClientErrorFields{Type: "upstream_error", Code: "upstream_request_rejected", Message: openAIUpstreamClientErrorFallbackMessage, StatusCode: resp.StatusCode}, false)
+				return nil, fmt.Errorf("%w: standby chat request rejected (HTTP 502)", errGrokRequestScoped)
+			}
 			s.handleGrokUnmeteredTextHTTPError(withGrokTeamRateLimitModel(ctx, upstreamModel), account, resp.StatusCode, resp.Header, respBody)
-			if s.shouldFailoverGrokUpstreamError(resp.StatusCode, respBody) {
+			if failover {
 				retryable, retryDelay, retryDeadline, retryMax := grokSameAccountRetryMetadata(account, resp.StatusCode, respBody)
 				return nil, &UpstreamFailoverError{
 					StatusCode:               resp.StatusCode,

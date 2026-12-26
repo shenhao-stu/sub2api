@@ -277,3 +277,57 @@ func TestGrokTextStandbyRecoveryWindows(t *testing.T) {
 		require.Equal(t, i, f.FailureStreak)
 	}
 }
+
+func TestGrokTextStandbyRejectedChatScope(t *testing.T) {
+	a := testGrokStandby(.14, time.Minute)
+	a.ID = 982410
+	a.Credentials["api_key"] = "test-only"
+	a.Credentials["base_url"] = "https://api.x.ai/v1"
+	const msg = `{"error":{"type":"upstream_error","message":"Upstream rejected the request"}}`
+	ctx := context.Background()
+	for i, tc := range []struct {
+		body    string
+		metered bool
+	}{
+		{msg, false},
+		{`{"error":{"message":"Upstream rejected the request"},"usage":{"prompt_tokens":100,"completion_tokens":7}}`, true},
+	} {
+		a.ID += int64(i)
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
+		up := &httpUpstreamRecorder{responses: []*http.Response{{StatusCode: 502, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(tc.body))}}}
+		svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: up}
+		result, err := svc.forwardAsRawChatCompletions(ctx, c, a, []byte(`{"model":"grok-4.7","messages":[{"role":"user","content":"test"}]}`), "")
+		require.Error(t, err)
+		var fo *UpstreamFailoverError
+		require.False(t, errors.As(err, &fo))
+		require.Len(t, up.requests, 1)
+		require.Equal(t, 502, rec.Code)
+		if tc.metered {
+			require.NotNil(t, result)
+			require.Equal(t, 100, result.Usage.InputTokens)
+			require.Equal(t, 7, result.Usage.OutputTokens)
+		} else {
+			require.Nil(t, result)
+			require.ErrorIs(t, err, errGrokRequestScoped)
+			require.Contains(t, rec.Body.String(), "upstream_request_rejected")
+			require.False(t, isGrokModelQuotaBlocked(a.ID, "grok-4.7", time.Now()))
+			require.Zero(t, svc.getOpenAIAccountModelTransientState().size())
+		}
+	}
+	for _, other := range []string{
+		`{"error":{"message":"Upstream access forbidden"}}`,
+		`{"error":{"message":"Upstream service temporarily unavailable"}}`,
+		`{"error":{"message":"Upstream rejected the request","code":"insufficient_quota"}}`,
+		`{"error":{"message":"Upstream rejected the request","status_code":429}}`,
+		`{"error":{"message":"Upstream rejected the request"},"usage":{}}`,
+	} {
+		require.False(t, grokStandbyChatRejected(a, "grok-4.7", 502, http.Header{}, []byte(other), true))
+	}
+	require.False(t, grokStandbyChatRejected(a, "grok-4.7", 502, http.Header{}, []byte(msg), false))
+	require.False(t, grokStandbyChatRejected(a, "grok-4.7", 502, http.Header{"Retry-After": {"15"}}, []byte(msg), true))
+	require.False(t, grokStandbyChatRejected(a, "grok-4.7", 429, http.Header{}, []byte(msg), true))
+	a.Type = AccountTypeOAuth
+	require.False(t, grokStandbyChatRejected(a, "grok-4.7", 502, http.Header{}, []byte(msg), true))
+}
