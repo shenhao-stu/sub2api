@@ -599,12 +599,12 @@ func (s *OpenAIGatewayService) applyGrokUpstreamFailureDecision(
 		reason = "grok payment required"
 	case GrokFailureEmptyUpstream, GrokFailureServer:
 		now := time.Now()
-		transient := s.recordOpenAIAccountModelTransientFailure(account, decision.Model, now)
+		transient := s.recordGrokTransientFailure(account, decision, now)
 		wait := applyGrokStandbyBackoff(account, decision, transient, now)
 		if transient.FailureStreak > 0 {
 			slog.Warn("grok_model_transient_state", "account_id", account.ID,
 				"model", decision.Model, "failure_streak", transient.FailureStreak,
-				"cooldown_ms", wait.Milliseconds())
+				"cooldown_ms", wait.Milliseconds(), "coalesced", transient.Coalesced)
 		}
 		return true
 	case GrokFailureModelCapacity:

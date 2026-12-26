@@ -40,6 +40,8 @@ func coolGrokTextStandby(a *Account, model string) {
 	}
 }
 
+const grokStandbyInitialPause = 2 * time.Second
+
 // Shorten only isolated wire-level gateway errors for metered Grok text.
 // A synthetic stream terminal has nil headers. Keep the existing minute for
 // truncation, unclassified failures and persistent supplier outages.
@@ -57,11 +59,22 @@ func grokStandbyHTTPFloor(status int, h http.Header, now, reset time.Time, obser
 		}
 		return delay
 	}
-	return 2 * time.Second
+	return grokStandbyInitialPause
+}
+
+func (s *OpenAIGatewayService) recordGrokTransientFailure(a *Account, d GrokUpstreamFailureDecision, now time.Time) openAIAccountModelTransientDecision {
+	if s != nil && a.grokTextStandby() && d.Class == GrokFailureServer && d.standbyHTTPFloor == grokStandbyInitialPause && strings.HasPrefix(strings.ToLower(d.Model), "grok-4.") {
+		return s.getOpenAIAccountModelTransientState().recordFailureWithWindow(a.ID, d.Model, now, grokStandbyInitialPause, time.Minute)
+	}
+	return s.recordOpenAIAccountModelTransientFailure(a, d.Model, now)
 }
 
 func applyGrokStandbyBackoff(a *Account, d GrokUpstreamFailureDecision, failure openAIAccountModelTransientDecision, now time.Time) time.Duration {
 	if !a.grokTextStandby() {
+		return failure.Cooldown
+	}
+	if failure.Coalesced {
+		markGrokModelQuotaBlock(a.ID, d.Model, failure.BlockUntil)
 		return failure.Cooldown
 	}
 	wait := time.Minute

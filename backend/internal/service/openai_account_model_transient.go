@@ -36,12 +36,14 @@ type openAIAccountModelTransientEntry struct {
 	lastFailure   time.Time
 	blockUntil    time.Time
 	lastTouched   time.Time
+	fixedWindow   bool
 }
 
 type openAIAccountModelTransientDecision struct {
 	FailureStreak int
 	Cooldown      time.Duration
 	BlockUntil    time.Time
+	Coalesced     bool
 }
 
 type openAIAccountModelTransientState struct {
@@ -77,6 +79,13 @@ func openAIAccountModelTransientKey(accountID int64, model string) (openAIAccoun
 }
 
 func (s *openAIAccountModelTransientState) recordFailure(accountID int64, model string, now time.Time) openAIAccountModelTransientDecision {
+	return s.recordFailureWithWindow(accountID, model, now, 0, 0)
+}
+
+// Nonzero floors count a burst as one failed recovery attempt. Keep the first
+// deadline fixed: outstanding responses must neither escalate nor slide it.
+// Other callers keep counting individual failures.
+func (s *openAIAccountModelTransientState) recordFailureWithWindow(accountID int64, model string, now time.Time, firstFloor, sustainedFloor time.Duration) openAIAccountModelTransientDecision {
 	key, ok := openAIAccountModelTransientKey(accountID, model)
 	if s == nil || !ok {
 		return openAIAccountModelTransientDecision{}
@@ -98,6 +107,10 @@ func (s *openAIAccountModelTransientState) recordFailure(accountID int64, model 
 	if !exists {
 		s.evictOldestLocked()
 	}
+	if firstFloor > 0 && entry.fixedWindow && now.Before(entry.blockUntil) && now.Sub(entry.lastFailure) > -openAIModelTransientStreakTTL {
+		return openAIAccountModelTransientDecision{FailureStreak: entry.failureStreak, Cooldown: entry.blockUntil.Sub(now), BlockUntil: entry.blockUntil, Coalesced: true}
+	}
+	entry.fixedWindow = firstFloor > 0
 	// The streak is cleared by recordSuccess. Only drop it here when the entry
 	// is stale beyond the TTL, or when the clock moved backwards.
 	if !exists || entry.lastFailure.IsZero() || now.Sub(entry.lastFailure) > openAIModelTransientStreakTTL || now.Before(entry.lastFailure) {
@@ -108,10 +121,13 @@ func (s *openAIAccountModelTransientState) recordFailure(accountID int64, model 
 	entry.lastFailure = now
 	entry.lastTouched = now
 
-	cooldown := time.Duration(0)
+	cooldown := firstFloor
 	switch {
 	case entry.failureStreak >= 3:
 		cooldown = openAIModelTransientLongCooldown
+		if sustainedFloor > cooldown {
+			cooldown = sustainedFloor
+		}
 	case entry.failureStreak == 2:
 		cooldown = openAIModelTransientShortCooldown
 	}
