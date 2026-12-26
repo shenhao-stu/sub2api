@@ -1467,7 +1467,7 @@ func (s *defaultOpenAIAccountScheduler) selectByLoadBalance(
 		// Per-account model free-usage soft-block (other models stay eligible).
 		modelFiltered := filterGrokModelQuotaBlockedAccounts(accounts, req.RequestedModel, now)
 		if len(modelFiltered) == 0 && len(accounts) > 0 {
-			return nil, 0, 0, 0, noAvailableOpenAISelectionError(req.RequestedModel, false, openAISelectionFilterStats{}.summary("grok_model_quota_block"))
+			return nil, 0, 0, 0, s.service.grokStandbyBusyError(accounts, req.RequestedModel, noAvailableOpenAISelectionError(req.RequestedModel, false, openAISelectionFilterStats{}.summary("grok_model_quota_block")))
 		}
 		accounts = modelFiltered
 	}
@@ -2235,7 +2235,19 @@ func (s *OpenAIGatewayService) selectAccountWithScheduler(
 	previousResponseCanMove bool,
 	useUpstreamTokenCost bool,
 ) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
-	selection, decision, err := s.selectAccountWithSchedulerBySize(ctx, groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost)
+	selectOnce := func() (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
+		return s.selectAccountWithSchedulerBySize(ctx, groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost)
+	}
+	selection, decision, err := selectOnce()
+	if err != nil && selection == nil && platform == PlatformGrok && requiredCapability == OpenAIEndpointCapabilityChatCompletions && len(excludedIDs) == 0 && !openAICompositePoolActive(ctx) {
+		started := time.Now()
+		if waitForGrokStandby(ctx, err, grokStandbyWaiters) {
+			// Run ordinary selection exactly once more, including all current
+			// entitlement, pricing, quota, concurrency and fresh-account gates.
+			selection, decision, err = selectOnce()
+			slog.Info("grok_standby_selection_wait", "wait_ms", time.Since(started).Milliseconds(), "selected", err == nil && selection != nil && selection.Account != nil)
+		}
+	}
 	if err == nil || openAIProxyStreamQuarantineBypassed(ctx) {
 		return selection, decision, err
 	}
