@@ -137,9 +137,8 @@ func TestGrokTextStandbyHTTPBackoff(t *testing.T) {
 		require.False(t, isGrokModelQuotaBlocked(a.ID, "grok-4.6", start))
 		require.Nil(t, a.RateLimitResetAt)
 	}
-	for i, d := range []time.Duration{2 * time.Second, 10 * time.Second, time.Minute, time.Minute} {
-		clearBlock() // simulate expiry without disturbing the consecutive failure count
-		fail([]int{502, 503, 504, 502}[i], http.Header{}, d)
+	for _, code := range []int{502, 503, 504, 502} {
+		fail(code, http.Header{}, 2*time.Second)
 	}
 	clearBlock()
 	svc.ReportOpenAIAccountScheduleResult(a, "grok-4.7", true, nil)
@@ -181,7 +180,10 @@ func TestGrokTextStandbyHTTPBurst(t *testing.T) {
 	}
 	wg.Wait()
 	for _, m := range []string{"grok-4.7", "grok-4.7-latest"} {
-		require.Empty(t, filterGrokModelQuotaBlockedAccounts([]Account{*a}, m, now.Add(55*time.Second)))
+		require.Empty(t, filterGrokModelQuotaBlockedAccounts([]Account{*a}, m, now.Add(time.Second)))
+	}
+	for _, m := range []string{"grok-4.7", "grok-4.7-latest"} {
+		require.Len(t, filterGrokModelQuotaBlockedAccounts([]Account{*a}, m, now.Add(3*time.Second)), 1)
 	}
 	require.Len(t, filterGrokModelQuotaBlockedAccounts([]Account{*a}, "grok-4.6", now), 1)
 	require.False(t, isGrokModelQuotaBlocked(a.ID, "grok-4.7", now.Add(65*time.Second)))
@@ -240,5 +242,38 @@ func TestGrokTextStandbyResponsesBillingBoundary(t *testing.T) {
 			require.False(t, isGrokModelQuotaBlocked(a.ID, "grok-4.7", now.Add(3*time.Second)))
 		}
 		require.False(t, isGrokModelQuotaBlocked(a.ID, "grok-4.7", now.Add(61*time.Second)))
+	}
+}
+
+func TestGrokTextStandbyRecoveryWindows(t *testing.T) {
+	a := testGrokStandby(.14, time.Minute)
+	a.ID = 982407
+	svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig()}
+	now := time.Now()
+	d := GrokUpstreamFailureDecision{Class: GrokFailureServer, Model: "grok-4.7", standbyHTTPFloor: grokStandbyHTTPFloor(502, http.Header{}, now, time.Time{}, false)}
+	for i, want := range []time.Duration{2 * time.Second, 10 * time.Second, time.Minute, time.Minute} {
+		f := svc.recordGrokTransientFailure(a, d, now)
+		require.False(t, f.Coalesced)
+		require.Equal(t, i+1, f.FailureStreak)
+		require.Equal(t, want, f.Cooldown)
+		for _, delta := range []time.Duration{121 * time.Millisecond, 0, -time.Millisecond, want - time.Nanosecond} {
+			joined := svc.recordGrokTransientFailure(a, d, now.Add(delta))
+			require.True(t, joined.Coalesced)
+			require.Equal(t, f.FailureStreak, joined.FailureStreak)
+			require.Equal(t, f.BlockUntil, joined.BlockUntil)
+			require.Equal(t, want-delta, joined.Cooldown)
+		}
+		now = f.BlockUntil
+	}
+	svc.ReportOpenAIAccountScheduleResult(a, d.Model, true, nil)
+	require.Equal(t, 1, svc.recordGrokTransientFailure(a, d, now).FailureStreak)
+	d.standbyHTTPFloor = time.Minute
+	require.False(t, svc.recordGrokTransientFailure(a, d, now).Coalesced)
+	a.Type = AccountTypeOAuth
+	d.standbyHTTPFloor = grokStandbyInitialPause
+	for i := 3; i <= 5; i++ {
+		f := svc.recordGrokTransientFailure(a, d, now)
+		require.False(t, f.Coalesced)
+		require.Equal(t, i, f.FailureStreak)
 	}
 }
