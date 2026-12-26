@@ -1443,7 +1443,11 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 	}
 
 	if len(candidates) == 0 {
-		return nil, noAvailableOpenAISelectionError(requestedModel, false, filterStats.summary(""))
+		err := noAvailableOpenAISelectionError(requestedModel, false, filterStats.summary(""))
+		if platform == PlatformGrok && filterStats.reasons["runtime_blocked"] == 1 {
+			err = s.grokStandbyBusyError(accounts, requestedModel, err)
+		}
+		return nil, err
 	}
 	rateOrder := openAILegacyUpstreamRateOrder{}
 	if preferLowUpstreamRate {
