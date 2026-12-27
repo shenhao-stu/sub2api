@@ -623,6 +623,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 
 	resultWithUsage := func() *OpenAIForwardResult {
 		return &OpenAIForwardResult{
+			ImageCountUnmeasured:          true,
 			RequestID:                     requestID,
 			UpstreamHeaders:               resp.Header,
 			Usage:                         usage,
@@ -811,6 +812,7 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 		usage = applyKimiCacheWriteHeaders(c, resp.Header, parsedUsage, respBody)
 	}
 	result := &OpenAIForwardResult{
+		ImageCountUnmeasured:          true,
 		RequestID:                     requestID,
 		UpstreamHeaders:               resp.Header,
 		Usage:                         usage,

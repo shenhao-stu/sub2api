@@ -921,6 +921,13 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageTokenCostForResult(
 	longContextBillingGate *bool,
 	modelLongContextExempt bool,
 ) (*CostBreakdown, error) {
+	imageCount := 0
+	if result != nil {
+		imageCount = result.ImageCount
+		if result.ImageCountUnmeasured && imageCount == 0 {
+			imageCount = -1 // unknown is distinct from a confirmed zero
+		}
+	}
 	if result == nil || len(result.TurnUsages) == 0 {
 		return s.calculateOpenAIRecordUsageTokenCost(
 			ctx,
@@ -929,6 +936,7 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageTokenCostForResult(
 			multiplier,
 			pricingAt,
 			tokens,
+			imageCount,
 			serviceTier,
 			reasoningEffort,
 			longContextBillingGate,
@@ -947,6 +955,7 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageTokenCostForResult(
 			multiplier,
 			pricingAt,
 			turnTokens,
+			imageCount,
 			turnTier,
 			reasoningEffort,
 			longContextBillingGate,
@@ -964,6 +973,7 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageTokenCostForResult(
 				multiplier,
 				pricingAt,
 				bestTokens,
+				imageCount,
 				bestTier,
 				reasoningEffort,
 				longContextBillingGate,
@@ -1094,6 +1104,7 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageTokenCost(
 	multiplier float64,
 	pricingAt time.Time,
 	tokens UsageTokens,
+	imageCount int,
 	serviceTier string,
 	reasoningEffort string,
 	longContextBillingGate *bool,
@@ -1101,13 +1112,18 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageTokenCost(
 ) (*CostBreakdown, error) {
 	if s.resolver != nil && apiKey.Group != nil {
 		gid := apiKey.Group.ID
-		return s.billingService.CalculateCostUnified(CostInput{
+		input := CostInput{
 			Ctx: ctx, Model: billingModel, GroupID: &gid, Group: apiKey.Group,
 			Tokens: tokens, RequestCount: 1, RateMultiplier: multiplier, PricingAt: pricingAt,
 			ServiceTier: serviceTier, ReasoningEffort: reasoningEffort, Resolver: s.resolver,
 			LongContextBillingEnabled:      longContextBillingGate,
 			DisableModelLongContextPricing: modelLongContextExempt,
-		})
+		}
+		input.Resolved = s.resolver.Resolve(ctx, PricingInput{Model: billingModel, GroupID: &gid, Group: apiKey.Group})
+		if imageCount == 0 && tokens.ImageOutputTokens == 0 && input.Resolved != nil && input.Resolved.Mode == BillingModeImage {
+			return &CostBreakdown{BillingMode: string(BillingModeImage)}, nil
+		}
+		return s.billingService.CalculateCostUnified(input)
 	}
 	return s.billingService.calculateCostWithServiceTierPolicy(
 		billingModel,

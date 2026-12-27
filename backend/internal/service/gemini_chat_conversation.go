@@ -49,6 +49,10 @@ func geminiChatInputError(param, message string) *openAIClientErrorFields {
 // Gemini v1 pairs function responses by name and call order, not Chat IDs.
 // IDs resolve only within the pending model turn; no history is moved across it.
 func geminiChatContents(body []byte) ([]byte, *openAIClientErrorFields) {
+	return geminiChatContentsWithAudio(body, nil)
+}
+
+func geminiChatContentsWithAudio(body []byte, normalized map[int]json.RawMessage) ([]byte, *openAIClientErrorFields) {
 	var req struct {
 		Messages []geminiChatMessage `json:"messages"`
 	}
@@ -90,6 +94,9 @@ func geminiChatContents(body []byte) ([]byte, *openAIClientErrorFields) {
 		}
 	}
 	for i, m := range req.Messages {
+		if content, ok := normalized[i]; ok {
+			m.Content = content
+		}
 		param := fmt.Sprintf("messages[%d]", i)
 		switch m.Role {
 		case "system", "developer":

@@ -2,6 +2,7 @@ package service
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -37,6 +38,7 @@ var cursorResponsesUnsupportedFields = []string{
 	"safety_identifier",
 	"metadata",
 	"stream_options",
+	"stop",
 }
 
 // ForwardAsChatCompletions accepts a Chat Completions request body, converts it
@@ -65,6 +67,16 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 		err := fmt.Errorf("usage receipt v2 does not support cache-write TTL metering for this account")
 		writeRequestAdmissionError(c, http.StatusBadRequest, "invalid_request_error", "unsupported_metering_protocol", err.Error())
 		return nil, err
+	}
+	// Invalid audio on conversion routes is a client error even before pricing.
+	if account != nil && (account.Platform == PlatformOpenAI || account.Platform == PlatformGrok) && account.Type == AccountTypeOAuth && (bytes.Contains(body, []byte("input_audio")) || bytes.Contains(body, []byte("INPUT_AUDIO")) || bytes.Contains(body, []byte(`\u`))) {
+		var ccReq apicompat.ChatCompletionsRequest
+		if err := json.Unmarshal(body, &ccReq); err != nil {
+			return nil, err
+		}
+		if _, _, err := apicompat.NormalizeChatInputAudio(&ccReq, false); writeChatInputAudioValidationError(c, err) {
+			return nil, err
+		}
 	}
 	if err := s.requireOpenAIForwardPricing(ctx, c, account, body, defaultMappedModel); err != nil {
 		return nil, err
@@ -271,6 +283,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		chatReq.Model = upstreamModel
 		responsesReq, err = chatCompletionsToResponses(s.cfg, &chatReq)
 		if err != nil {
+			writeChatInputAudioValidationError(c, err)
 			return nil, fmt.Errorf("convert chat completions to responses: %w", err)
 		}
 		responsesReq.Model = upstreamModel
@@ -1631,7 +1644,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			// Do not let upstream comments or partial frames suppress downstream
 			// keepalives: those bytes may never be forwarded to the client.
 			writeStreamHeaders()
-			n, err := fmt.Fprint(c.Writer, ": keepalive\n\n")
+			n, err := fmt.Fprint(c.Writer, ":\n\n")
 			recordOpenAIStreamKeepaliveBytes(c, n)
 			if err != nil {
 				logger.L().Info("openai chat_completions stream: client disconnected during keepalive",

@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/tidwall/gjson"
 )
 
 const (
@@ -35,10 +37,11 @@ const (
 	openAIOAuth429Quota5h
 	openAIOAuth429Quota7d
 	openAIOAuth429QuotaReset
+	openAIOAuth429UsageLimit
 )
 
 // classifyOpenAIOAuth429 区分账号配额耗尽信号与普通瞬时 429。只有窗口达到
-// 100% 或响应体明确给出 reset 时间时，才视为配额限流信号。
+// 100%、明确报告 usage_limit_reached 或响应体明确给出 reset 时间时，才视为配额限流信号。
 func classifyOpenAIOAuth429(headers http.Header, responseBody []byte) (openAIOAuth429Disposition, *time.Time) {
 	if snapshot := ParseCodexRateLimitHeaders(headers); snapshot != nil {
 		if normalized := snapshot.Normalize(); normalized != nil {
@@ -67,7 +70,20 @@ func classifyOpenAIOAuth429(headers http.Header, responseBody []byte) (openAIOAu
 		resetAt := time.Unix(*resetUnix, 0)
 		return openAIOAuth429QuotaReset, &resetAt
 	}
+	if isOpenAIUsageLimitReachedError(responseBody) {
+		return openAIOAuth429UsageLimit, nil
+	}
 	return openAIOAuth429Transient, nil
+}
+
+// Never infer exhausted quota from arbitrary user-facing error text.
+func isOpenAIUsageLimitReachedError(payload []byte) bool {
+	for _, path := range []string{"response.error.code", "response.error.type", "error.code", "error.type"} {
+		if strings.EqualFold(strings.TrimSpace(gjson.GetBytes(payload, path).String()), "usage_limit_reached") {
+			return true
+		}
+	}
+	return false
 }
 
 func openAIAccountStateContext(ctx context.Context) (context.Context, context.CancelFunc) {

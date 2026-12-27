@@ -608,7 +608,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 				quotaPlatform = service.QuotaPlatform(attemptPolicy.AttemptCtx, apiKey)
 			}
 			sessionID := service.ExtractClientSessionID(c)
-			stampForwardRequestedReasoningEffort(result, service.RequestedReasoningEffortFromContext(c.Request.Context()))
+			stampForwardRequestedReasoningEffort(result, service.RequestedReasoningEffortFromContextForModels(c.Request.Context(), result.UpstreamModel, result.Model))
 			usageFields := clientRequestedUsageFields(c, billingChannelMapping, reqModel, result.UpstreamModel)
 			submit := h.submitUsageRecordTask
 			if err != nil || account.Platform == service.PlatformGemini {

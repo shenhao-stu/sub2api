@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"golang.org/x/sync/singleflight"
 )
@@ -2637,6 +2638,12 @@ func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResult(account *Accoun
 	// A price gate or a request-scoped safety refusal is not evidence of account health.
 	if len(observedErr) > 0 && (errors.Is(observedErr[0], errGrokRequestScoped) || errors.Is(observedErr[0], errDeepSeekToolScoped) || (!success && errors.Is(observedErr[0], ErrModelPricingUnavailable))) {
 		return false
+	}
+	if !success && len(observedErr) > 0 {
+		var validationErr *apicompat.InputAudioValidationError
+		if errors.As(observedErr[0], &validationErr) {
+			return false
+		}
 	}
 	accountID := account.ID
 	healthTripped := false

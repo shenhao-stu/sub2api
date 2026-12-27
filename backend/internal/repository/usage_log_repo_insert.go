@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -205,14 +206,14 @@ func (r *usageLogRepository) CreateBestEffort(ctx context.Context, log *service.
 	select {
 	case r.bestEffortBatchCh <- req:
 	case <-ctx.Done():
-		return service.MarkUsageLogCreateDropped(ctx.Err())
+		return &usageLogBatchFailure{repo: r, cause: service.MarkUsageLogCreateDropped(ctx.Err()), prepared: req.prepared, apiKeyID: req.apiKeyID}
 	}
 
 	select {
 	case err := <-req.resultCh:
 		return err
 	case <-ctx.Done():
-		return service.MarkUsageLogCreateDropped(ctx.Err())
+		return &usageLogBatchFailure{repo: r, cause: service.MarkUsageLogCreateDropped(ctx.Err()), prepared: req.prepared, apiKeyID: req.apiKeyID}
 	}
 }
 
@@ -613,14 +614,11 @@ func (r *usageLogRepository) flushBestEffortBatch(db *sql.DB, batch []usageLogBe
 	if _, err := db.ExecContext(ctx, query, args...); err != nil {
 		logger.LegacyPrintf("repository.usage_log", "best-effort batch insert failed: %v", err)
 		for _, group := range groupOrder {
-			singleErr := execUsageLogInsertNoResult(ctx, db, group.prepared)
-			if singleErr != nil {
-				logger.LegacyPrintf("repository.usage_log", "best-effort single fallback insert failed: %v", singleErr)
-			} else if group.prepared.requestID != "" && r != nil && r.bestEffortRecent != nil {
-				r.bestEffortRecent.SetDefault(group.key, struct{}{})
-			}
+			// Let the caller retry once with a fresh deadline. Never block the
+			// batch worker on individual writes using the failed batch's context.
+			failed := &usageLogBatchFailure{repo: r, cause: err, prepared: group.prepared, apiKeyID: group.apiKeyID}
 			for _, req := range group.reqs {
-				sendUsageLogBestEffortResult(req.resultCh, singleErr)
+				sendUsageLogBestEffortResult(req.resultCh, failed)
 			}
 		}
 		return
@@ -633,6 +631,49 @@ func (r *usageLogRepository) flushBestEffortBatch(db *sql.DB, batch []usageLogBe
 			sendUsageLogBestEffortResult(req.resultCh, nil)
 		}
 	}
+}
+
+// All waiters for a failed batch key share the first row and one SQL attempt.
+type usageLogBatchFailure struct {
+	repo     *usageLogRepository
+	cause    error
+	prepared usageLogInsertPrepared
+	apiKeyID int64
+	once     sync.Once
+	retryErr error
+}
+
+func (e *usageLogBatchFailure) Error() string { return e.cause.Error() }
+func (e *usageLogBatchFailure) Unwrap() error { return e.cause }
+
+// RetryUsageLog accepts only the failed batch snapshot, never a transaction
+// error or a new billing request. Queue timeouts can race a late bulk insert.
+func (r *usageLogRepository) RetryUsageLog(ctx context.Context, cause error) error {
+	failed, ok := cause.(*usageLogBatchFailure)
+	if !ok || failed.repo != r || r.db == nil || r.logRetrySlots == nil || dbent.TxFromContext(ctx) != nil ||
+		!service.ValidUsageLogRetryKey(failed.prepared.requestID, failed.apiKeyID) {
+		return cause
+	}
+	failed.once.Do(func() {
+		select {
+		case r.logRetrySlots <- struct{}{}:
+			defer func() { <-r.logRetrySlots }()
+		case <-ctx.Done():
+			failed.retryErr = ctx.Err()
+			return
+		}
+		key, cached := r.bestEffortRecentKey(failed.prepared.requestID, failed.apiKeyID)
+		if cached {
+			if _, exists := r.bestEffortRecent.Get(key); exists {
+				return
+			}
+		}
+		failed.retryErr = execUsageLogInsertNoResult(ctx, r.db, failed.prepared)
+		if failed.retryErr == nil && cached {
+			r.bestEffortRecent.SetDefault(key, struct{}{})
+		}
+	})
+	return failed.retryErr
 }
 
 func sendUsageLogBestEffortResult(ch chan error, err error) {

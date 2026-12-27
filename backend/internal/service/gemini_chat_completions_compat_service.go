@@ -47,15 +47,20 @@ func (s *GeminiMessagesCompatService) forwardAsOpenAI(ctx context.Context, c *gi
 	includeUsage := ccReq.StreamOptions != nil && ccReq.StreamOptions.IncludeUsage
 
 	// 历史推理内容不回传给 Gemini：Gemini 的思考连续性由 thoughtSignature 承载。
-	for i := range ccReq.Messages {
-		ccReq.Messages[i].ReasoningContent = ""
-		ccReq.Messages[i].Reasoning = ""
-		if ccReq.Messages[i].Role == "assistant" {
-			ccReq.Messages[i].Content = dropChatReasoningContentParts(ccReq.Messages[i].Content)
-		}
-	}
+	dropChatHistoryReasoning(ccReq.Messages)
 
-	contents, fields := geminiChatContents(body)
+	converted, media, err := apicompat.NormalizeChatInputAudio(&ccReq, true)
+	if err != nil {
+		if !writeChatInputAudioValidationError(c, err) {
+			return nil, s.writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", "Invalid audio input")
+		}
+		return nil, err
+	}
+	normalized := make(map[int]json.RawMessage, len(media))
+	for i := range media {
+		normalized[i] = converted.Messages[i].Content
+	}
+	contents, fields := geminiChatContentsWithAudio(body, normalized)
 	if fields != nil {
 		writeOpenAIErrorFields(c, *fields, false)
 		return nil, errors.New(fields.Message)
@@ -69,6 +74,9 @@ func (s *GeminiMessagesCompatService) forwardAsOpenAI(ctx context.Context, c *gi
 	}
 	responsesReq, err := chatCompletionsToResponses(s.cfg, &configReq)
 	if err != nil {
+		if writeChatInputAudioValidationError(c, err) {
+			return nil, err
+		}
 		return nil, s.writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 	}
 

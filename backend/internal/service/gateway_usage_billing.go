@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
@@ -72,6 +73,19 @@ type apiKeyAuthCacheInvalidator interface {
 
 type usageLogBestEffortWriter interface {
 	CreateBestEffort(ctx context.Context, log *UsageLog) error
+}
+
+type usageLogRetryWriter interface {
+	RetryUsageLog(ctx context.Context, cause error) error
+}
+
+const usageLogRetryTimeout = 2 * time.Second
+
+// ValidUsageLogRetryKey mirrors usage_logs.request_id VARCHAR(64). Never
+// truncate an invalid key to make it fit or retry a nullable request ID.
+func ValidUsageLogRetryKey(requestID string, apiKeyID int64) bool {
+	id := strings.TrimSpace(requestID)
+	return apiKeyID > 0 && id != "" && !strings.ContainsRune(id, 0) && utf8.ValidString(id) && utf8.RuneCountInString(id) <= 64
 }
 
 // postUsageBillingParams 统一扣费所需的参数
@@ -659,17 +673,20 @@ func writeUsageLogBestEffort(ctx context.Context, repo UsageLogRepository, usage
 	if writer, ok := repo.(usageLogBestEffortWriter); ok {
 		if err := writer.CreateBestEffort(usageCtx, usageLog); err != nil {
 			logger.LegacyPrintf(logKey, "Create usage log failed: %v", err)
-			// 计费已在此前完成，日志必须落库：dropped（批处理队列超时）同样走同步兜底，
-			// 否则会出现“已扣费但无 usage_log”的对账缺口（issue #3656）。
-			// 重复写入由 usage_logs 的 ON CONFLICT (request_id, api_key_id) DO NOTHING 防护。
-			fallbackCtx := usageCtx
-			if usageCtx.Err() != nil {
-				// usageCtx 已耗尽（best-effort 入队阻塞到期限）：换新的 detached 窗口，避免兜底必然失败。
-				var fallbackCancel context.CancelFunc
-				fallbackCtx, fallbackCancel = detachedBillingContext(context.Background())
-				defer fallbackCancel()
+			// A late batch may still commit. Retry only with a valid unique key
+			// and a fresh, bounded budget (including waiting for a DB slot).
+			if !ValidUsageLogRetryKey(usageLog.RequestID, usageLog.APIKeyID) {
+				return
 			}
-			if _, syncErr := repo.Create(fallbackCtx, usageLog); syncErr != nil {
+			fallbackCtx, fallbackCancel := context.WithTimeout(context.WithoutCancel(usageCtx), usageLogRetryTimeout)
+			defer fallbackCancel()
+			var syncErr error
+			if retry, ok := repo.(usageLogRetryWriter); ok {
+				syncErr = retry.RetryUsageLog(fallbackCtx, err)
+			} else {
+				_, syncErr = repo.Create(fallbackCtx, usageLog)
+			}
+			if syncErr != nil {
 				logger.LegacyPrintf(logKey, "Create usage log sync fallback failed: %v", syncErr)
 			}
 		}

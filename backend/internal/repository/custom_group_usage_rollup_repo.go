@@ -169,21 +169,63 @@ func (r *dashboardAggregationRepository) SyncGroupUsageRollups(ctx context.Conte
 	}
 	todayStart = service.GroupUsageTodayStart(todayStart)
 	if db, ok := r.sql.(*sql.DB); ok {
-		tx, err := db.BeginTx(ctx, nil)
-		if err != nil {
-			return err
+		for {
+			// Migration 223 takes KEY SHARE on the same row for every usage insert.
+			// Release FOR UPDATE between short, independently published windows.
+			// Always re-read the watermark under lock: a late write can move it back.
+			more, err := publishGroupUsageWindow(ctx, db, todayStart)
+			if err != nil || !more {
+				return err
+			}
+			// Queued KEY SHARE readers follow an updated tuple to its new
+			// version. Re-locking immediately can starve them across commits.
+			// Yield outside the transaction, holding no connection or locks.
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(75 * time.Millisecond):
+			}
 		}
-		txRepo := newDashboardAggregationRepositoryWithSQL(tx)
-		if err := txRepo.syncGroupUsageRollupsInTx(ctx, todayStart); err != nil {
-			_ = tx.Rollback()
-			return err
-		}
-		return tx.Commit()
 	}
 	return r.syncGroupUsageRollupsInTx(ctx, todayStart)
 }
 
+func publishGroupUsageWindow(ctx context.Context, db *sql.DB, todayStart time.Time) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	// Retention and startup syncs can run concurrently, even with a
+	// leader for each job. Let one publisher advance this window instead
+	// of queueing other publishers ahead of live inserts. Xact-scoped,
+	// so cancellation or a pooled connection cannot strand the lock.
+	var acquired bool
+	if err := tx.QueryRowContext(ctx, "SELECT pg_try_advisory_xact_lock(742319830223)").Scan(&acquired); err != nil {
+		return false, fmt.Errorf("acquire group usage publish lock: %w", err)
+	}
+	if !acquired {
+		// The active publisher advances the watermark. If it fails, readers
+		// still use the raw tail and the next scheduled sync resumes there.
+		return false, nil
+	}
+	repo := newDashboardAggregationRepositoryWithSQL(tx)
+	more, err := repo.syncGroupUsageWindow(ctx, todayStart, 2)
+	if err != nil {
+		return false, err
+	}
+	return more, tx.Commit()
+}
+
+// Caller-owned transactions (e.g. an explicit recomputation) stay atomic.
 func (r *dashboardAggregationRepository) syncGroupUsageRollupsInTx(ctx context.Context, todayStart time.Time) error {
+	_, err := r.syncGroupUsageWindow(ctx, todayStart, 0)
+	return err
+}
+
+func (r *dashboardAggregationRepository) syncGroupUsageWindow(ctx context.Context, todayStart time.Time, days int) (bool, error) {
 	var closedBefore string
 	var previousRetainedFrom time.Time
 	var stateTimezoneName string
@@ -193,7 +235,7 @@ func (r *dashboardAggregationRepository) syncGroupUsageRollupsInTx(ctx context.C
 		WHERE id = 1
 		FOR UPDATE
 	`, nil, &closedBefore, &previousRetainedFrom, &stateTimezoneName); err != nil {
-		return fmt.Errorf("读取分组用量汇总水位: %w", err)
+		return false, fmt.Errorf("读取分组用量汇总水位: %w", err)
 	}
 
 	todayDate := service.GroupUsageDate(todayStart)
@@ -204,23 +246,23 @@ func (r *dashboardAggregationRepository) syncGroupUsageRollupsInTx(ctx context.C
 		var err error
 		closedTime, err = service.ParseGroupUsageDate(closedBefore)
 		if err != nil {
-			return fmt.Errorf("解析分组用量汇总水位 %q: %w", closedBefore, err)
+			return false, fmt.Errorf("解析分组用量汇总水位 %q: %w", closedBefore, err)
 		}
 		todayDateTime, err := service.ParseGroupUsageDate(todayDate)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if closedTime.After(todayDateTime) {
-			return fmt.Errorf("分组用量汇总水位位于未来: %s", closedBefore)
+			return false, fmt.Errorf("分组用量汇总水位位于未来: %s", closedBefore)
 		}
 		if closedBefore == todayDate {
-			return nil
+			return false, nil
 		}
 	}
 
 	var earliest sql.NullTime
 	if err := scanSingleRow(ctx, r.sql, "SELECT MIN(created_at) FROM usage_logs", nil, &earliest); err != nil {
-		return fmt.Errorf("读取最早用量记录: %w", err)
+		return false, fmt.Errorf("读取最早用量记录: %w", err)
 	}
 	retainedFrom := todayStart
 	if earliest.Valid {
@@ -229,7 +271,7 @@ func (r *dashboardAggregationRepository) syncGroupUsageRollupsInTx(ctx context.C
 	retainedDate := service.GroupUsageDate(retainedFrom)
 	retainedDateTime, err := service.ParseGroupUsageDate(retainedDate)
 	if err != nil {
-		return err
+		return false, err
 	}
 	rebuildStartDate := retainedDate
 	if !timezoneChanged && closedTime.After(retainedDateTime) {
@@ -237,7 +279,17 @@ func (r *dashboardAggregationRepository) syncGroupUsageRollupsInTx(ctx context.C
 	}
 	rebuildStart, err := service.ParseGroupUsageDate(rebuildStartDate)
 	if err != nil {
-		return err
+		return false, err
+	}
+
+	more := false
+	if days > 0 {
+		end := rebuildStart.AddDate(0, 0, days)
+		if end.Before(todayStart) {
+			todayStart = end.UTC()
+			todayDate = service.GroupUsageDate(end)
+			more = true
+		}
 	}
 
 	if _, err := r.sql.ExecContext(ctx, `
@@ -246,7 +298,7 @@ func (r *dashboardAggregationRepository) syncGroupUsageRollupsInTx(ctx context.C
 			OR (bucket_date >= $2::date AND bucket_date < $3::date)
 			OR bucket_date >= $3::date
 	`, retainedDate, rebuildStartDate, todayDate); err != nil {
-		return fmt.Errorf("清理分组用量日桶: %w", err)
+		return false, fmt.Errorf("清理分组用量日桶: %w", err)
 	}
 
 	if _, err := r.sql.ExecContext(ctx, `
@@ -266,7 +318,7 @@ func (r *dashboardAggregationRepository) syncGroupUsageRollupsInTx(ctx context.C
 			actual_cost = EXCLUDED.actual_cost,
 			computed_at = EXCLUDED.computed_at
 	`, rebuildStart.UTC(), todayStart.UTC(), timezoneName); err != nil {
-		return fmt.Errorf("重建分组用量日桶: %w", err)
+		return false, fmt.Errorf("重建分组用量日桶: %w", err)
 	}
 
 	if _, err := r.sql.ExecContext(ctx, `
@@ -277,9 +329,9 @@ func (r *dashboardAggregationRepository) syncGroupUsageRollupsInTx(ctx context.C
 			updated_at = NOW()
 		WHERE id = 1
 	`, todayDate, retainedFrom, timezoneName); err != nil {
-		return fmt.Errorf("更新分组用量汇总水位: %w", err)
+		return false, fmt.Errorf("更新分组用量汇总水位: %w", err)
 	}
-	return nil
+	return more, nil
 }
 
 func lockGroupUsageRollupState(ctx context.Context, tx *sql.Tx) error {
