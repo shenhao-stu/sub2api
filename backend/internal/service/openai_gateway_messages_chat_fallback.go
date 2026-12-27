@@ -213,6 +213,7 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsAnthropic(
 	c.Data(http.StatusOK, "application/json", injectKimiCacheWriteUsage(c, encoded))
 
 	return &OpenAIForwardResult{
+		ImageCountUnmeasured:        true,
 		RequestID:                   requestID,
 		UpstreamHeaders:             resp.Header,
 		Usage:                       usage,
@@ -277,6 +278,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 		// masks the truncation, and surface the error to flag usage incomplete
 		// (mirrors forwardResponsesViaRawChatCompletions).
 		return &OpenAIForwardResult{
+			ImageCountUnmeasured:        true,
 			RequestID:                   requestID,
 			UpstreamHeaders:             resp.Header,
 			Usage:                       usage,
@@ -315,6 +317,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 	}
 
 	return &OpenAIForwardResult{
+		ImageCountUnmeasured:        true,
 		RequestID:                   requestID,
 		UpstreamHeaders:             resp.Header,
 		Usage:                       usage,

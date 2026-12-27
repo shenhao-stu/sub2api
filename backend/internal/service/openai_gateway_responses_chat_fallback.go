@@ -197,6 +197,7 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsResponses(
 	c.Data(http.StatusOK, "application/json", injectKimiCacheWriteUsage(c, encoded))
 
 	return &OpenAIForwardResult{
+		ImageCountUnmeasured:        true,
 		RequestID:                   requestID,
 		UpstreamHeaders:             resp.Header,
 		Usage:                       usage,
@@ -271,6 +272,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 
 	if scan.Err != nil {
 		return &OpenAIForwardResult{
+			ImageCountUnmeasured:        true,
 			RequestID:                   requestID,
 			UpstreamHeaders:             resp.Header,
 			Usage:                       scan.Usage,
@@ -287,6 +289,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 	}
 	if err := state.ValidateToolCallArguments(); err != nil {
 		return &OpenAIForwardResult{
+			ImageCountUnmeasured:        true,
 			RequestID:                   requestID,
 			UpstreamHeaders:             resp.Header,
 			Usage:                       scan.Usage,
@@ -319,6 +322,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 	}
 
 	return &OpenAIForwardResult{
+		ImageCountUnmeasured:        true,
 		RequestID:                   requestID,
 		UpstreamHeaders:             resp.Header,
 		Usage:                       scan.Usage,

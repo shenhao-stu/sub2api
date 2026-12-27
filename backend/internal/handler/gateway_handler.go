@@ -1555,8 +1555,9 @@ func (h *GatewayHandler) Models(c *gin.Context) {
 		return
 	}
 
-	if platform == service.PlatformOllamaCloud {
-		writeModelsList(c, platform, filter.FilterIDs(service.DefaultOllamaCloudModelIDs()), h.cfg)
+	// Use the same platform catalogs as allowlisted and Codex discovery.
+	if platform == service.PlatformOpenCodeGo || platform == service.PlatformOllamaCloud {
+		writeModelsList(c, platform, filter.FilterIDs(defaultModelIDsForPlatform(platform)), h.cfg)
 		return
 	}
 
@@ -1669,7 +1670,7 @@ func (h *GatewayHandler) compositeAvailableModels(ctx context.Context, groupID *
 		if platform == service.PlatformTypeSafe && !includeSystemOne {
 			continue
 		}
-		platformModels := h.gatewayService.GetAvailableModels(ctx, groupID, platform)
+		platformModels := h.gatewayService.GetCompositePlatformModels(ctx, groupID, platform)
 		if len(platformModels) == 0 && (platform != service.PlatformOpenAI || platformModels == nil) {
 			// CN 供应商没有静态默认模型列表（defaultModelIDsForPlatform 的
 			// default 分支是 Claude 列表），composite 下只暴露账号映射键。

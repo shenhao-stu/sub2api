@@ -11,6 +11,7 @@ import (
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -98,11 +99,22 @@ func (s *adminServiceImpl) GetGroupModelsListCandidates(ctx context.Context, id 
 	}
 
 	candidates := defaultModelsListCandidateIDs(platform)
-	if id <= 0 || s.accountRepo == nil {
+	if s.accountRepo == nil || (id <= 0 && adminaccess.RestrictedFromContext(ctx) != nil) {
 		return candidates, nil
 	}
 
-	accounts, err := s.accountRepo.ListSchedulableByGroupID(ctx, id)
+	var (
+		accounts []Account
+		err      error
+	)
+	switch {
+	case id > 0:
+		accounts, err = s.accountRepo.ListSchedulableByGroupID(ctx, id)
+	case platform == PlatformComposite:
+		accounts, err = s.accountRepo.ListSchedulable(ctx)
+	default:
+		accounts, err = s.accountRepo.ListSchedulableByPlatform(ctx, platform)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -119,7 +131,16 @@ func (s *adminServiceImpl) GetGroupModelsListCandidates(ctx context.Context, id 
 		} else if acc.Platform != platform {
 			continue
 		}
-		for model := range acc.GetModelMapping() {
+		mapping := acc.GetModelMapping()
+		if len(mapping) == 0 && acc.IsOllamaCloud() {
+			for _, model := range acc.GetOllamaCloudOutboundModels() {
+				if _, ok := seen[model]; !ok {
+					seen[model] = struct{}{}
+					candidates = append(candidates, model)
+				}
+			}
+		}
+		for model := range mapping {
 			model = strings.TrimSpace(model)
 			if model == "" {
 				continue

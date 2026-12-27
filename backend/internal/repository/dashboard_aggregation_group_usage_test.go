@@ -21,6 +21,7 @@ func TestDashboardAggregationRepositorySyncGroupUsageRollupsNoopsAtCurrentDate(t
 	todayStart := time.Date(2026, 8, 13, 16, 0, 0, 0, time.UTC)
 
 	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT pg_try_advisory_xact_lock").WillReturnRows(sqlmock.NewRows([]string{"ok"}).AddRow(true))
 	mock.ExpectQuery(`SELECT closed_before::text, retained_from.*FOR UPDATE`).
 		WillReturnRows(sqlmock.NewRows([]string{"closed_before", "retained_from", "timezone_name"}).
 			AddRow("2026-08-14", time.Unix(0, 0).UTC(), "Asia/Shanghai"))
@@ -38,23 +39,35 @@ func TestDashboardAggregationRepositorySyncGroupUsageRollupsRebuildsWhenTimezone
 	todayStart := time.Date(2026, 3, 9, 4, 0, 0, 0, time.UTC)
 	retainedFrom := time.Date(2026, 3, 1, 5, 0, 0, 0, time.UTC)
 
-	mock.ExpectBegin()
-	mock.ExpectQuery(`SELECT closed_before::text, retained_from.*FOR UPDATE`).
-		WillReturnRows(sqlmock.NewRows([]string{"closed_before", "retained_from", "timezone_name"}).
-			AddRow("2026-03-09", time.Unix(0, 0).UTC(), "Asia/Shanghai"))
-	mock.ExpectQuery(`SELECT MIN\(created_at\) FROM usage_logs`).
-		WillReturnRows(sqlmock.NewRows([]string{"min"}).AddRow(retainedFrom))
-	mock.ExpectExec(`DELETE FROM usage_group_daily_rollups`).
-		WithArgs("2026-03-01", "2026-03-01", "2026-03-09").
-		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec(`INSERT INTO usage_group_daily_rollups`).
-		WithArgs(retainedFrom, todayStart, "America/New_York").
-		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec(`UPDATE usage_group_rollup_state`).
-		WithArgs("2026-03-09", retainedFrom, "America/New_York").
-		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectCommit()
+	closedBefore, zone := "2026-03-09", "Asia/Shanghai"
+	// The DST transition is inside the fourth chunk. Publishing in 48-hour
+	// increments instead of local calendar dates would double count an hour.
+	start, err := service.ParseGroupUsageDate("2026-03-01")
+	require.NoError(t, err)
+	for i := 0; i < 4; i++ {
+		end := start.AddDate(0, 0, 2)
+		mock.ExpectBegin()
+		mock.ExpectQuery("SELECT pg_try_advisory_xact_lock").WillReturnRows(sqlmock.NewRows([]string{"ok"}).AddRow(true))
+		mock.ExpectQuery(`SELECT closed_before::text, retained_from.*FOR UPDATE`).
+			WillReturnRows(sqlmock.NewRows([]string{"closed_before", "retained_from", "timezone_name"}).
+				AddRow(closedBefore, time.Unix(0, 0).UTC(), zone))
+		mock.ExpectQuery(`SELECT MIN\(created_at\) FROM usage_logs`).
+			WillReturnRows(sqlmock.NewRows([]string{"min"}).AddRow(retainedFrom))
+		mock.ExpectExec(`DELETE FROM usage_group_daily_rollups`).
+			WithArgs("2026-03-01", service.GroupUsageDate(start), service.GroupUsageDate(end)).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec(`INSERT INTO usage_group_daily_rollups`).
+			WithArgs(start.UTC(), end.UTC(), "America/New_York").
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec(`UPDATE usage_group_rollup_state`).
+			WithArgs(service.GroupUsageDate(end), retainedFrom, "America/New_York").
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectCommit()
 
+		closedBefore, zone = service.GroupUsageDate(end), "America/New_York"
+		start = end
+	}
+	require.True(t, start.Equal(todayStart))
 	require.NoError(t, repo.SyncGroupUsageRollups(context.Background(), todayStart))
 	require.NoError(t, mock.ExpectationsWereMet())
 }
@@ -68,6 +81,7 @@ func TestDashboardAggregationRepositorySyncGroupUsageRollupsPublishesWatermarkLa
 	rebuildStart := time.Date(2026, 8, 12, 16, 0, 0, 0, time.UTC)
 
 	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT pg_try_advisory_xact_lock").WillReturnRows(sqlmock.NewRows([]string{"ok"}).AddRow(true))
 	mock.ExpectQuery(`SELECT closed_before::text, retained_from.*FOR UPDATE`).
 		WillReturnRows(sqlmock.NewRows([]string{"closed_before", "retained_from", "timezone_name"}).
 			AddRow("2026-08-13", time.Unix(0, 0).UTC(), "Asia/Shanghai"))
@@ -95,6 +109,7 @@ func TestDashboardAggregationRepositorySyncGroupUsageRollupsRejectsFutureWaterma
 	todayStart := time.Date(2026, 8, 13, 16, 0, 0, 0, time.UTC)
 
 	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT pg_try_advisory_xact_lock").WillReturnRows(sqlmock.NewRows([]string{"ok"}).AddRow(true))
 	mock.ExpectQuery(`SELECT closed_before::text, retained_from.*FOR UPDATE`).
 		WillReturnRows(sqlmock.NewRows([]string{"closed_before", "retained_from", "timezone_name"}).
 			AddRow("2026-08-15", time.Unix(0, 0).UTC(), "Asia/Shanghai"))
@@ -102,6 +117,17 @@ func TestDashboardAggregationRepositorySyncGroupUsageRollupsRejectsFutureWaterma
 
 	err := repo.SyncGroupUsageRollups(context.Background(), todayStart)
 	require.ErrorContains(t, err, "未来")
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestDashboardAggregationRepositorySyncConcurrentPublisherSkipsRowLock(t *testing.T) {
+	setGroupUsageRollupTestTimezone(t)
+	db, mock := newSQLMock(t)
+	repo := newDashboardAggregationRepositoryWithSQL(db)
+	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT pg_try_advisory_xact_lock").WillReturnRows(sqlmock.NewRows([]string{"ok"}).AddRow(false))
+	mock.ExpectRollback()
+	require.NoError(t, repo.SyncGroupUsageRollups(context.Background(), time.Now()))
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -203,6 +229,7 @@ func TestDashboardAggregationRepositoryCleanupUsageLogsNonPartitionedInvalidates
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT pg_try_advisory_xact_lock").WillReturnRows(sqlmock.NewRows([]string{"ok"}).AddRow(true))
 	mock.ExpectQuery(`SELECT closed_before::text, retained_from.*FOR UPDATE`).
 		WillReturnRows(sqlmock.NewRows([]string{"closed_before", "retained_from", "timezone_name"}).
 			AddRow(service.GroupUsageDate(todayStart), time.Unix(0, 0).UTC(), "Asia/Shanghai"))
@@ -262,6 +289,7 @@ func TestDashboardAggregationRepositoryCleanupUsageLogsPartitionedSortsAndInvali
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT pg_try_advisory_xact_lock").WillReturnRows(sqlmock.NewRows([]string{"ok"}).AddRow(true))
 	mock.ExpectQuery(`SELECT closed_before::text, retained_from.*FOR UPDATE`).
 		WillReturnRows(sqlmock.NewRows([]string{"closed_before", "retained_from", "timezone_name"}).
 			AddRow(service.GroupUsageDate(todayStart), time.Unix(0, 0).UTC(), "Asia/Shanghai"))
