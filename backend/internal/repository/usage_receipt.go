@@ -61,7 +61,29 @@ func (r *usageLogRepository) GetUsageReceipt(ctx context.Context, apiKeyID int64
 			}
 		}
 	}
-	return r.recoverAnthropicReceipt(ctx, apiKeyID, requestID, receipt, readErr)
+	receipt, readErr = r.recoverAnthropicReceipt(ctx, apiKeyID, requestID, receipt, readErr)
+	// A Gemini disk failure cannot shadow another protocol's receipt or claim.
+	if r.agyJournal == nil || (readErr != nil && !errors.Is(readErr, service.ErrUsageLogNotFound)) || (receipt != nil && receipt.InboundEndpoint != service.AGYNativeReceiptEndpoint) {
+		return receipt, readErr
+	}
+	e, err := r.agyJournal.load(apiKeyID, requestID)
+	if err != nil {
+		if receipt != nil && !errors.Is(err, service.ErrChatReceiptConflict) {
+			return receipt, nil
+		}
+		return nil, err
+	}
+	if e == nil {
+		return receipt, readErr
+	}
+	if !validWireFinalEnvelope(*e) || !service.ValidateAGYNativeReceipt(e.Receipt) {
+		return nil, service.ErrChatReceiptConflict
+	}
+	if err := r.saveWireFinal(ctx, *e); err != nil {
+		return nil, err
+	}
+	removeWireFinalJournal(r.agyJournal, *e)
+	return e.Receipt, nil
 }
 
 func (r *usageLogRepository) readUsageReceipt(ctx context.Context, apiKeyID int64, requestID string) (*service.UsageReceipt, error) {
@@ -84,5 +106,5 @@ func (r *usageLogRepository) readUsageReceipt(ctx context.Context, apiKeyID int6
 }
 
 func (r *usageLogRepository) SaveUsageReceipt(ctx context.Context, apiKeyID int64, receipt *service.UsageReceipt) error {
-	return r.persistAnthropicReceipt(ctx, apiKeyID, receipt)
+	return r.persistWireReceipt(ctx, apiKeyID, receipt)
 }

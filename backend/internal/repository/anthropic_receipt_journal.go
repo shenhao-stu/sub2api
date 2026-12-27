@@ -15,7 +15,14 @@ import (
 // V1 has no pre-dispatch claim. This envelope freezes only an already observed
 // final, using the same private, bounded, fsynced journal as Chat receipts.
 func anthropicReceiptEnvelope(key int64, receipt *service.UsageReceipt) (chatReceiptEnvelope, error) {
-	if key <= 0 || !validAnthropicReceipt(receipt) {
+	if !validAnthropicReceipt(receipt) {
+		return chatReceiptEnvelope{}, service.ErrChatReceiptConflict
+	}
+	return wireFinalEnvelope(key, receipt)
+}
+
+func wireFinalEnvelope(key int64, receipt *service.UsageReceipt) (chatReceiptEnvelope, error) {
+	if key <= 0 || !(validAnthropicReceipt(receipt) || service.ValidateAGYNativeReceipt(receipt)) {
 		return chatReceiptEnvelope{}, service.ErrChatReceiptConflict
 	}
 	copy := *receipt
@@ -49,9 +56,10 @@ func anthropicReceiptHash(r service.UsageReceipt) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func validAnthropicJournalEnvelope(e chatReceiptEnvelope) bool {
+func validWireFinalEnvelope(e chatReceiptEnvelope) bool {
 	return e.State == "final" && e.AccountID == 0 && e.BillingRequestID == "" &&
-		validAnthropicReceipt(e.Receipt) && e.Claim.Token == e.Claim.RequestID &&
+		(validAnthropicReceipt(e.Receipt) || service.ValidateAGYNativeReceipt(e.Receipt)) && e.Claim != nil &&
+		e.Receipt.InboundEndpoint == e.Claim.Endpoint && e.Claim.Token == e.Claim.RequestID &&
 		e.Receipt.RequestID == e.Claim.RequestID && e.Receipt.Model == e.Claim.Model &&
 		e.Claim.PayloadHash == anthropicReceiptHash(*e.Receipt)
 }
@@ -70,13 +78,13 @@ func (j *chatReceiptJournal) persistAnthropicFinal(e chatReceiptEnvelope) (chatR
 	if err != nil {
 		return e, err
 	}
-	if prior == nil || !validAnthropicJournalEnvelope(*prior) || *prior.Claim != *e.Claim {
+	if prior == nil || !validWireFinalEnvelope(*prior) || *prior.Claim != *e.Claim {
 		return e, service.ErrChatReceiptConflict
 	}
 	return *prior, nil
 }
 
-func (r *usageLogRepository) saveAnthropicReceipt(ctx context.Context, e chatReceiptEnvelope) error {
+func (r *usageLogRepository) saveWireFinal(ctx context.Context, e chatReceiptEnvelope) error {
 	payload, err := json.Marshal(e.Receipt)
 	if err != nil {
 		return err
@@ -107,32 +115,35 @@ func (r *usageLogRepository) saveAnthropicReceipt(ctx context.Context, e chatRec
 	return nil
 }
 
-func (r *usageLogRepository) persistAnthropicReceipt(ctx context.Context, key int64, receipt *service.UsageReceipt) error {
-	e, err := anthropicReceiptEnvelope(key, receipt)
+func (r *usageLogRepository) persistWireReceipt(ctx context.Context, key int64, receipt *service.UsageReceipt) error {
+	journal, journalErr := r.anthropicJournal, r.anthropicJournalErr
+	if receipt != nil && receipt.InboundEndpoint == service.AGYNativeReceiptEndpoint {
+		journal, journalErr = r.agyJournal, r.agyJournalErr
+	}
+	e, err := wireFinalEnvelope(key, receipt)
 	if err != nil {
 		return err
 	}
-	journalErr := r.anthropicJournalErr
-	if r.anthropicJournal != nil {
-		e, journalErr = r.anthropicJournal.persistAnthropicFinal(e)
+	if journal != nil {
+		e, journalErr = journal.persistAnthropicFinal(e)
 	}
 	if errors.Is(journalErr, service.ErrChatReceiptConflict) {
 		return journalErr
 	}
-	if err := r.saveAnthropicReceipt(ctx, e); err != nil {
+	if err := r.saveWireFinal(ctx, e); err != nil {
 		return errors.Join(err, journalErr)
 	}
 	if journalErr == nil {
-		r.removeAnthropicJournal(e)
+		removeWireFinalJournal(journal, e)
 	} else {
 		slog.Error("provider_usage_receipt_journal_failed_pg_confirmed", "api_key_id", key, "request_id", receipt.RequestID)
 	}
 	return nil
 }
 
-func (r *usageLogRepository) removeAnthropicJournal(e chatReceiptEnvelope) {
-	if r.anthropicJournal != nil {
-		if err := r.anthropicJournal.remove(e); err != nil {
+func removeWireFinalJournal(journal *chatReceiptJournal, e chatReceiptEnvelope) {
+	if journal != nil {
+		if err := journal.remove(e); err != nil {
 			slog.Error("provider_usage_receipt_journal_cleanup_failed", "api_key_id", e.Claim.APIKeyID, "request_id", e.Claim.RequestID)
 		}
 	}
@@ -156,12 +167,12 @@ func (r *usageLogRepository) recoverAnthropicReceipt(ctx context.Context, key in
 		}
 		return receipt, readErr
 	}
-	if !validAnthropicJournalEnvelope(*final) {
+	if !validWireFinalEnvelope(*final) || !validAnthropicReceipt(final.Receipt) {
 		return nil, service.ErrChatReceiptConflict
 	}
-	if err := r.saveAnthropicReceipt(ctx, *final); err != nil {
+	if err := r.saveWireFinal(ctx, *final); err != nil {
 		return nil, err
 	}
-	r.removeAnthropicJournal(*final)
+	removeWireFinalJournal(r.anthropicJournal, *final)
 	return final.Receipt, nil
 }

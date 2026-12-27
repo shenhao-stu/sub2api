@@ -144,6 +144,8 @@ type usageLogRepository struct {
 	chatJournalErr      error
 	anthropicJournal    *chatReceiptJournal
 	anthropicJournalErr error
+	agyJournal          *chatReceiptJournal
+	agyJournalErr       error
 	sql                 sqlExecutor
 	db                  *sql.DB
 
