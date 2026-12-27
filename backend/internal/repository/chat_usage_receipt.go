@@ -196,5 +196,8 @@ func decodeProviderReceipt(payload []byte, apiKeyID int64, requestID string) (*s
 	if err := json.Unmarshal(payload, &receipt); err != nil {
 		return nil, err
 	}
+	if receipt.InboundEndpoint == service.AGYNativeReceiptEndpoint && (receipt.RequestID != requestID || !service.ValidateAGYNativeReceipt(&receipt)) {
+		return nil, service.ErrChatReceiptConflict
+	}
 	return &receipt, nil
 }

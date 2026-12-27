@@ -659,6 +659,7 @@ type ClaudeUsage struct {
 	receiptInvalid           bool
 	receiptOutputSeen        bool
 	receiptMeasured          *UsageReceipt
+	agyReceiptTurn           string
 	receiptWire              UsageReceipt
 	receiptInputSeen         bool
 	receiptFinal             bool

@@ -255,6 +255,11 @@ func (s *GatewayService) recordProviderUsageReceipt(ctx context.Context, input *
 	if input.OriginalModel != "" {
 		model = input.OriginalModel
 	}
+	if input.InboundEndpoint == AGYNativeReceiptEndpoint || r.Usage.receiptMeasured.InboundEndpoint == AGYNativeReceiptEndpoint {
+		if ctx == nil || !validAGYReceiptBinding(ctx, input, id, model) {
+			return
+		}
+	}
 	receipt := *r.Usage.receiptMeasured
 	receipt.Object = "sub2api.usage_receipt"
 	receipt.Version = 1

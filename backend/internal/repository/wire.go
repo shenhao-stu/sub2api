@@ -79,13 +79,19 @@ func ProvideUsageLogRepository(client *ent.Client, db *sql.DB, cfg *config.Confi
 	if cfg == nil {
 		r.chatJournalErr = errors.New("missing receipt journal configuration")
 		r.anthropicJournalErr = r.chatJournalErr
+		r.agyJournalErr = r.chatJournalErr
 	} else {
 		r.chatJournal, r.chatJournalErr = newChatReceiptJournal(cfg.Gateway.ChatUsageReceiptJournalDir)
 		// A sibling namespace leaves old releases' v2 inventory and reads intact.
 		r.anthropicJournal, r.anthropicJournalErr = newChatReceiptJournal(strings.TrimRight(cfg.Gateway.ChatUsageReceiptJournalDir, "/") + ".anthropic-v1")
+		// Separate files protect older releases and keep Gemini from using Claude's journal quota.
+		r.agyJournal, r.agyJournalErr = newChatReceiptJournal(strings.TrimRight(cfg.Gateway.ChatUsageReceiptJournalDir, "/") + ".gemini-v1")
 	}
 	if r.chatJournalErr != nil {
 		slog.Error("provider_chat_usage_receipt_journal_unavailable")
+	}
+	if r.agyJournalErr != nil {
+		slog.Error("provider_gemini_usage_receipt_journal_unavailable")
 	}
 	if r.anthropicJournalErr != nil {
 		slog.Error("provider_anthropic_usage_receipt_journal_unavailable")
