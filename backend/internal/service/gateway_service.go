@@ -776,6 +776,7 @@ type GatewayFailureReason string
 // trigger account failover. Additive metadata keeps existing composite literals
 // source-compatible and preserves their legacy retry-next-account behavior.
 type UpstreamFailoverError struct {
+	agyQuotaUntil     time.Time
 	StreamFailedFrame *OpenAIStreamFailedFrame `json:"-"`
 	// FirstAttemptQuotaGuard is set only for a verified zero-dispatch quota refusal on the first transport attempt.
 	FirstAttemptQuotaGuard   bool
