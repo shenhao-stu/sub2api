@@ -306,6 +306,9 @@ func (s *FailoverState) allExclusionsAreNonRetryable() bool {
 // when another full queue window no longer fits. Only a queue refusal can
 // advance the counter. No request is canceled and no retry is added.
 func (s *FailoverState) limitAGYRequeue(account *service.Account, failure *service.UpstreamFailoverError) {
+	if failure.RespectAGYQuota(account) {
+		return
+	}
 	wait, limit, budget, ok := failure.AGYQueueWait(account)
 	if !ok {
 		return

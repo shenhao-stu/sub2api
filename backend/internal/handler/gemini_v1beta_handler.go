@@ -987,6 +987,9 @@ func (h *GatewayHandler) handleGeminiFailoverExhausted(c *gin.Context, failoverE
 
 	// 使用默认的错误映射
 	status, message := mapGeminiUpstreamError(statusCode)
+	if delay := failoverErr.AGYQuotaDelay(); delay > 0 && !c.Writer.Written() {
+		c.Header("Retry-After", strconv.Itoa(delay))
+	}
 	googleError(c, status, message)
 }
 

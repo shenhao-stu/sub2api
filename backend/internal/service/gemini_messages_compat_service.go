@@ -1491,6 +1491,13 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 			switch policy {
 			case ErrorPolicySkipped:
 				if failoverErr := s.skippedErrorPolicyFailoverError(c, account, resp.StatusCode, respBody, requestID); failoverErr != nil {
+					// Only carry the validated relay turn, never a forwarded client header.
+					if resp.StatusCode == http.StatusTooManyRequests && !c.Writer.Written() {
+						if turn := agyOpsID(c, account, resp.Header); turn != "" {
+							failoverErr.ResponseHeaders = make(http.Header)
+							failoverErr.ResponseHeaders.Set(agyReceiptHeader, turn)
+						}
+					}
 					return nil, failoverErr
 				}
 				if account.IsCustomErrorCodesEnabled() {
