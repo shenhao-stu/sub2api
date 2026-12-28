@@ -107,9 +107,9 @@ func requestFeaturesSupportedBy(ctx context.Context, account *Account) bool {
 // 文档会被交给读不了它的上游。所以拿不准时算有；但只是提到文件名或类型的文字不算，否则
 // 谈论文档的对话都去不了兜底上游。
 //
-// 识别不校验请求体，也不会让请求失败：请求体不是 JSON 对象时不报任何特征；读到不成 JSON
-// 的地方就停，只报在那之前已经认出的附件。两种情况下请求都照常按没有该特征处理，是否
-// 拒绝由各入口自己的校验决定。
+// 识别不校验请求体，也不会让请求失败：请求体不是 JSON 对象时不报任何特征（最前面的一个
+// UTF-8 BOM 跳过不算）；读到不成 JSON 的地方就停，只报在那之前已经认出的附件。两种情况
+// 下请求都照常按没有该特征处理，是否拒绝由各入口自己的校验决定。
 func DetectRequestFeatures(body []byte) []string {
 	if requestBodyCarriesOfficeDocument(body) {
 		return []string{RequestFeatureOfficeDocument}
@@ -157,6 +157,7 @@ var (
 		[]byte(".rtf"),
 	}
 	requestFeatureDataURLScheme = []byte("data:")
+	requestFeatureUTF8BOM       = []byte("\xEF\xBB\xBF")
 )
 
 // 内容嗅探认的文件开头（见 requestFeatureOfficePayload）。
@@ -188,6 +189,8 @@ const (
 	requestFeatureMaxKeyBytes       = 256
 	requestFeatureMaxMediaTypeBytes = 1024
 	requestFeatureMaxNameBytes      = 4096
+	// 扫描器认识的键里最长的是 generate_content_request，24 个字节。
+	requestFeatureMaxKnownKeyBytes = 32
 	// 内容嗅探对每个字符串只读开头这么多字节的原文：开头的空白、data URL 的头和 Base64 都算
 	// 在里面。Base64 最多解出 requestFeatureMaxPayloadBytes 字节，够放 ZIP 的第一个本地文件头
 	// （30 字节）、条目的名字和 mimetype 条目的内容。
@@ -202,6 +205,10 @@ const (
 )
 
 // requestFeatureNode 是扫描时所在对象的种类，决定其中哪些键有意义。没列出的键一律跳过。
+//
+// 键名不分 ASCII 字母的大小写：网关自己做协议转换时用 encoding/json 把请求体解进结构体，
+// 它匹配字段名不分大小写，所以 InlineData、File_Data、Messages 到了上游一样是附件。下面
+// 和 member 里的键名一律按小写写。
 type requestFeatureNode int
 
 const (
@@ -243,6 +250,7 @@ type requestFeatureScanner struct {
 //     tool_result.content 与 source.content 里的块。
 //
 // 判据是 MIME 字段或 data URL 的类型在上面的表里，或文件名、链接路径的扩展名在表里。
+// 键名不分 ASCII 字母的大小写（见 requestFeatureNode），上面写的是各协议文档里的写法。
 //
 // 二、任何位置的字符串值，开头是 Office 文档的 Base64（见 requestFeatureSniffPayload）。
 // 这一条不看结构：不认识的键、写错的键、嵌套超过深度上限的内容、工具的参数和结果里的
@@ -252,6 +260,8 @@ type requestFeatureScanner struct {
 // 认不出来的：只给了 file_id 的附件，看不出类型；数据不在字符串开头的，比如套在一段 JSON
 // 文本里的附件、正文中间贴的 Base64；不是 Base64 的，比如直接贴进正文的 RTF 源码。
 func requestBodyCarriesOfficeDocument(body []byte) bool {
+	// 有的客户端在请求体最前面放一个 UTF-8 的 BOM。
+	body = bytes.TrimPrefix(body, requestFeatureUTF8BOM)
 	s := requestFeatureScanner{body: body}
 	i := s.skipSpace(0)
 	if i >= len(body) || body[i] != '{' {
@@ -462,8 +472,10 @@ func (s *requestFeatureScanner) list(i, depth int, node requestFeatureNode) (int
 
 // member 处理对象的一个键值：i 是值的开头，返回值之后的位置以及是否认出了 Office 文档。
 // 值是字符串时先做内容嗅探，再按所在的位置看它是不是类型、文件名或链接；值是对象或数组时
-// 按键名决定往里走还是跳过。
+// 按键名决定往里走还是跳过。键名不分 ASCII 字母的大小写。
 func (s *requestFeatureScanner) member(key []byte, i, depth int, node requestFeatureNode, state *requestFeatureObjectState) (int, bool) {
+	var folded [requestFeatureMaxKnownKeyBytes]byte
+	key = requestFeatureFoldKey(folded[:0], key)
 	body := s.body
 	if body[i] == '"' {
 		end := s.stringEnd(i)
@@ -476,9 +488,9 @@ func (s *requestFeatureScanner) member(key []byte, i, depth int, node requestFea
 	switch node {
 	case requestFeatureNodeRoot:
 		switch string(key) {
-		case "contents", "messages", "input", "content", "systemInstruction", "system_instruction":
+		case "contents", "messages", "input", "content", "systeminstruction", "system_instruction":
 			return s.list(i, depth, requestFeatureNodePart)
-		case "request", "requests", "generateContentRequest", "generate_content_request":
+		case "request", "requests", "generatecontentrequest", "generate_content_request":
 			return s.list(i, depth, requestFeatureNodeRoot)
 		}
 
@@ -491,11 +503,11 @@ func (s *requestFeatureScanner) member(key []byte, i, depth int, node requestFea
 		switch string(key) {
 		case "parts", "content", "output":
 			return s.list(i, depth, requestFeatureNodePart)
-		case "functionResponse", "function_response":
+		case "functionresponse", "function_response":
 			if body[i] == '{' {
 				return s.list(i, depth, requestFeatureNodeFunctionResponse)
 			}
-		case "inlineData", "inline_data", "fileData", "file", "input_file", "source":
+		case "inlinedata", "inline_data", "filedata", "file", "input_file", "source":
 			if body[i] == '{' {
 				state.attachment = true
 				return s.list(i, depth, requestFeatureNodeAttachment)
@@ -520,8 +532,30 @@ func (s *requestFeatureScanner) member(key []byte, i, depth int, node requestFea
 	return s.skipValue(i)
 }
 
-// requestFeatureStringMember 处理值是字符串的键值：raw 是两个引号之间的原始字节。返回是否
-// 认出了 Office 文档；要等对象看完才能下结论的线索记在 state 里。
+// requestFeatureFoldKey 返回 key 把 ASCII 大写字母换成小写之后的样子，要换时写进 dst。键名
+// 不分大小写的只有 ASCII 字母：U+017F（长 s）、U+212A（开尔文符号）这样的字符不动，
+// 含它们的键不会被当成认识的键。比认识的键都长的不用看，原样返回。
+func requestFeatureFoldKey(dst, key []byte) []byte {
+	if len(key) > cap(dst) {
+		return key
+	}
+	for i, c := range key {
+		if c >= 'A' && c <= 'Z' {
+			dst = append(dst, key[:i]...)
+			for _, c := range key[i:] {
+				if c >= 'A' && c <= 'Z' {
+					c += 'a' - 'A'
+				}
+				dst = append(dst, c)
+			}
+			return dst
+		}
+	}
+	return key
+}
+
+// requestFeatureStringMember 处理值是字符串的键值：key 已经换成小写，raw 是两个引号之间的
+// 原始字节。返回是否认出了 Office 文档；要等对象看完才能下结论的线索记在 state 里。
 func requestFeatureStringMember(key, raw []byte, node requestFeatureNode, state *requestFeatureObjectState) bool {
 	switch node {
 	case requestFeatureNodePart:
@@ -541,9 +575,9 @@ func requestFeatureStringMember(key, raw []byte, node requestFeatureNode, state 
 			case "file", "input_file", "document":
 				state.attachment = true
 			}
-		case "mimeType", "mime_type", "media_type":
+		case "mimetype", "mime_type", "media_type":
 			return requestFeatureOfficeMediaTypeValue(raw)
-		case "filename", "file_name", "displayName", "display_name":
+		case "filename", "file_name", "displayname", "display_name":
 			return requestFeatureOfficeFileNameValue(raw)
 		case "name":
 			// 消息的 name 是说话人，工具调用的 name 是工具名；只有内容块本身是附件时才是文件名。
@@ -554,11 +588,11 @@ func requestFeatureStringMember(key, raw []byte, node requestFeatureNode, state 
 
 	case requestFeatureNodeAttachment:
 		switch string(key) {
-		case "mimeType", "mime_type", "media_type":
+		case "mimetype", "mime_type", "media_type":
 			return requestFeatureOfficeMediaTypeValue(raw)
-		case "filename", "file_name", "displayName", "display_name", "name":
+		case "filename", "file_name", "displayname", "display_name", "name":
 			return requestFeatureOfficeFileNameValue(raw)
-		case "url", "file_url", "fileUri", "file_uri":
+		case "url", "file_url", "fileuri", "file_uri":
 			return requestFeatureOfficeURL(raw)
 		case "data", "file_data":
 			// Messages 的纯文本文档（source.type 为 text）把正文放在 data 里，要等看到 type 再定。

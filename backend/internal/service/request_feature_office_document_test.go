@@ -272,14 +272,17 @@ func officeProtocolGroups() (carries, plain []officeDetectGroup) {
 // 所有字符串（键和值）逐字符写成 \uXXXX。
 func TestDetectRequestFeatures_OfficeDocumentIgnoresEncoding(t *testing.T) {
 	carries, plain := officeProtocolGroups()
+	keyCarries, keyPlain := officeKeyCaseGroups()
 	for _, set := range []struct {
 		want   bool
 		groups []officeDetectGroup
 	}{
 		{true, officeMissedGroups()},
 		{true, carries},
+		{true, keyCarries},
 		{false, officeMistakenGroups()},
 		{false, plain},
+		{false, keyPlain},
 	} {
 		for _, group := range set.groups {
 			for _, tc := range group.cases {

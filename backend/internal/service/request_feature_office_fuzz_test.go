@@ -38,12 +38,13 @@ import (
 // officePayloadBodies：它有一千多份，全拿来当模糊测试的种子，光过一遍种子就要半分钟。
 func officeExpectedBodies() (carries, plain []string) {
 	protocolCarries, protocolPlain := officeProtocolGroups()
-	for _, group := range slices.Concat(officeMissedGroups(), protocolCarries) {
+	keyCarries, keyPlain := officeKeyCaseGroups()
+	for _, group := range slices.Concat(officeMissedGroups(), protocolCarries, keyCarries) {
 		for _, tc := range group.cases {
 			carries = append(carries, tc.body)
 		}
 	}
-	for _, group := range slices.Concat(officeMistakenGroups(), protocolPlain) {
+	for _, group := range slices.Concat(officeMistakenGroups(), protocolPlain, keyPlain) {
 		for _, tc := range group.cases {
 			plain = append(plain, tc.body)
 		}
@@ -258,7 +259,7 @@ func TestDetectRequestFeatures_MatchesReference(t *testing.T) {
 		shape := shapes[n%len(shapes)]
 		body := officeEncodeBody(rng, generator.body(shape))
 		bytesTotal += len(body)
-		require.True(t, json.Valid(body), "the generator wrote invalid JSON: %s", body)
+		require.True(t, json.Valid(bytes.TrimPrefix(body, []byte("\uFEFF"))), "the generator wrote invalid JSON: %s", body)
 
 		want, comparable := officeReferenceVerdict(body)
 		if !comparable {
@@ -902,17 +903,21 @@ func (g *officeBodyGenerator) body(shape string) officeRefObject {
 }
 
 // officeEncodeBody 把生成的树写成 JSON，写法随机：分隔符两边加不加空白，字符串里哪些字符
-// 写成转义、用哪一种转义。
+// 写成转义、用哪一种转义，键名换不换大小写，最前面有没有 BOM。
 func officeEncodeBody(rng *rand.Rand, value any) []byte {
-	writer := officeBodyWriter{rng: rng, loose: rng.Intn(100) < 40}
+	writer := officeBodyWriter{rng: rng, loose: rng.Intn(100) < 40, recase: rng.Intn(100) < 30}
+	if rng.Intn(100) < 3 {
+		writer.out = append(writer.out, "\uFEFF"...)
+	}
 	writer.value(value)
 	return writer.out
 }
 
 type officeBodyWriter struct {
-	rng   *rand.Rand
-	out   []byte
-	loose bool
+	rng    *rand.Rand
+	out    []byte
+	loose  bool
+	recase bool // 这份请求体里的键名会被换大小写
 }
 
 func (w *officeBodyWriter) space() {
@@ -930,7 +935,7 @@ func (w *officeBodyWriter) value(value any) {
 				w.out = append(w.out, ',')
 			}
 			w.space()
-			w.text(member.key)
+			w.text(w.key(member.key))
 			w.space()
 			w.out = append(w.out, ':')
 			w.space()
@@ -960,6 +965,32 @@ func (w *officeBodyWriter) value(value any) {
 	default:
 		w.out = append(w.out, "null"...)
 	}
+}
+
+// key 偶尔给键名换个大小写，或者换进一个长得像的字符：前者扫描器照样认，后者不认。
+func (w *officeBodyWriter) key(key string) string {
+	if !w.recase {
+		return key
+	}
+	switch n := w.rng.Intn(100); {
+	case n < 5:
+		return strings.ToUpper(key)
+	case n < 10:
+		return strings.ToLower(key)
+	case n < 15 && key != "":
+		return strings.ToUpper(key[:1]) + key[1:]
+	case n < 20:
+		return strings.Map(func(r rune) rune {
+			if r >= 'a' && r <= 'z' && w.rng.Intn(3) == 0 {
+				return r - ('a' - 'A')
+			}
+			return r
+		}, key)
+	case n < 22:
+		// ſ 按 Unicode 的大小写折叠等于 s，但它不是 ASCII 字母。
+		return strings.Replace(key, "s", "ſ", 1)
+	}
+	return key
 }
 
 func (w *officeBodyWriter) escape(r rune) {

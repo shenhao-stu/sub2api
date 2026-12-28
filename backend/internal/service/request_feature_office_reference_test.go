@@ -108,6 +108,8 @@ type officeReference struct {
 // officeReferenceVerdict 返回参照实现的结论。comparable 为 false 表示请求体不是合法 JSON，
 // 或者结论取决于扫描器的长度上限。
 func officeReferenceVerdict(body []byte) (carries, comparable bool) {
+	// encoding/json 不接受 BOM；扫描器跳过请求体最前面的一个。
+	body = bytes.TrimPrefix(body, []byte("\uFEFF"))
 	if !json.Valid(body) {
 		return false, false
 	}
@@ -259,28 +261,30 @@ func (r *officeReference) object(object officeRefObject, depth int, node officeR
 	for _, member := range object {
 		text, isText := member.value.(officeRefString)
 		_, isObject := member.value.(officeRefObject)
+		// 键名不分 ASCII 字母的大小写，这里统一成小写再比。
+		key := officeRefLower(member.key)
 		found := false
 		switch node {
 		case officeRefRoot:
-			switch member.key {
-			case "contents", "messages", "input", "content", "systemInstruction", "system_instruction":
+			switch key {
+			case "contents", "messages", "input", "content", "systeminstruction", "system_instruction":
 				found = r.list(member.value, depth, officeRefPart)
-			case "request", "requests", "generateContentRequest", "generate_content_request":
+			case "request", "requests", "generatecontentrequest", "generate_content_request":
 				found = r.list(member.value, depth, officeRefRoot)
 			}
 
 		case officeRefFunctionResponse:
-			if member.key == "parts" {
+			if key == "parts" {
 				found = r.list(member.value, depth, officeRefPart)
 			}
 
 		case officeRefPart:
-			switch member.key {
+			switch key {
 			case "parts", "content", "output":
 				found = r.list(member.value, depth, officeRefPart)
-			case "functionResponse", "function_response":
+			case "functionresponse", "function_response":
 				found = isObject && r.list(member.value, depth, officeRefFunctionResponse)
-			case "inlineData", "inline_data", "fileData", "file", "input_file", "source":
+			case "inlinedata", "inline_data", "filedata", "file", "input_file", "source":
 				if isObject {
 					attachment = true
 					found = r.list(member.value, depth, officeRefAttachment)
@@ -305,9 +309,9 @@ func (r *officeReference) object(object officeRefObject, depth int, node officeR
 				if isText && (text.value == "file" || text.value == "input_file" || text.value == "document") {
 					attachment = true
 				}
-			case "mimeType", "mime_type", "media_type":
+			case "mimetype", "mime_type", "media_type":
 				found = isText && r.mediaType(text)
-			case "filename", "file_name", "displayName", "display_name":
+			case "filename", "file_name", "displayname", "display_name":
 				found = isText && r.fileName(text)
 			case "name":
 				if isText && r.fileName(text) {
@@ -316,12 +320,12 @@ func (r *officeReference) object(object officeRefObject, depth int, node officeR
 			}
 
 		case officeRefAttachment:
-			switch member.key {
-			case "mimeType", "mime_type", "media_type":
+			switch key {
+			case "mimetype", "mime_type", "media_type":
 				found = isText && r.mediaType(text)
-			case "filename", "file_name", "displayName", "display_name", "name":
+			case "filename", "file_name", "displayname", "display_name", "name":
 				found = isText && r.fileName(text)
-			case "url", "file_url", "fileUri", "file_uri":
+			case "url", "file_url", "fileuri", "file_uri":
 				found = isText && r.link(text)
 			case "data", "file_data":
 				if isText && r.dataURL(text) {
