@@ -559,6 +559,9 @@ func openAICompatibleAccountEligibilityFailureReasonBeforeProfit(ctx context.Con
 	if vetoed, reason := openAIImageSizeVetoReason(ctx, account); vetoed {
 		return reason
 	}
+	if vetoed, reason := requestFeatureVetoReason(ctx, account); vetoed {
+		return reason
+	}
 	return ""
 }
 

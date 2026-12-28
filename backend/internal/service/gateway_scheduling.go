@@ -1398,6 +1398,10 @@ func (s *GatewayService) gatewaySchedulingModelSupported(ctx context.Context, ac
 	if account == nil || requestedModel == "" {
 		return true
 	}
+	// 请求带有账号声明承接不了的特征（如兜底上游读不了的 Office 文档）时跳过它。
+	if vetoed, _ := requestFeatureVetoReason(ctx, account); vetoed {
+		return false
+	}
 	if GenericCompositePoolActive(ctx) {
 		claimModel := requestedModel
 		if publicModel, ok := RequestedPublicModelFromContext(ctx); ok && publicModel != "" {
