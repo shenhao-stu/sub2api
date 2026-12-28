@@ -501,6 +501,10 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 	if sessionHash != "" {
 		sessionKey = "gemini:" + sessionHash
 	}
+	// Names the record of the account that last served this conversation. It only
+	// decides whether thought signatures are forwarded as sent; it is neither the
+	// sticky session key nor an input to account selection.
+	conversationProvenanceKey := geminiConversationProvenanceKey(apiKey.ID, body)
 
 	// 查询粘性会话绑定的账号 ID（用于检测账号切换）
 	var sessionBoundAccountID int64
@@ -686,13 +690,27 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 			sessionBoundAccountID = account.ID
 		} else if sessionKey != "" && sessionBoundAccountID == 0 && !cleanedForUnknownBinding && bytes.Contains(body, []byte(`"thoughtSignature"`)) {
 			// 无缓存绑定但请求里已有 thoughtSignature：常见于缓存丢失/TTL 过期后，客户端继续携带旧签名。
-			// 为避免第一次转发就 400，这里做一次确定性清理，让新账号重新生成签名链路。
-			reqLog.Info("gemini.sticky_session_binding_missing",
-				zap.Bool("clean_thought_signature", service.GeminiNativeAllowsDummyThoughtSignature(account, modelName, body)),
-			)
-			sessionRequiresCleanForGemini = true
-			cleanedForUnknownBinding = true
-			sessionBoundAccountID = account.ID
+			// The binding also goes missing after an idle gap, a restart or a hop to
+			// another instance while the conversation is still served by the same
+			// account. When the conversation record names the account selected here,
+			// its signatures are this account's own and are forwarded unchanged, so
+			// the upstream sees the history it produced. A missing, failed or
+			// different record keeps the cleanup below. The record never takes part
+			// in account selection.
+			conversationAccountID, _ := h.gatewayService.GetCachedSessionAccountID(c.Request.Context(), apiKey.GroupID, conversationProvenanceKey)
+			if conversationAccountID > 0 && conversationAccountID == account.ID {
+				reqLog.Info("gemini.conversation_provenance_matched", zap.Int64("account_id", account.ID))
+				// Remember the account so a later switch within this request still cleans.
+				sessionBoundAccountID = account.ID
+			} else {
+				// 为避免第一次转发就 400，这里做一次确定性清理，让新账号重新生成签名链路。
+				reqLog.Info("gemini.sticky_session_binding_missing",
+					zap.Bool("clean_thought_signature", service.GeminiNativeAllowsDummyThoughtSignature(account, modelName, body)),
+				)
+				sessionRequiresCleanForGemini = true
+				cleanedForUnknownBinding = true
+				sessionBoundAccountID = account.ID
+			}
 		} else if sessionBoundAccountID == 0 {
 			// 记录本次请求中首次选择到的账号，便于同一请求内 failover 时检测切换。
 			sessionBoundAccountID = account.ID
@@ -914,6 +932,17 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 				reqLog.Warn("gemini.bind_sticky_session_failed", zap.Int64("account_id", account.ID), zap.Error(bindErr))
 			}
 			cancelBind()
+		}
+		// Record which account served the conversation, across instances and for
+		// as long as a sticky session lives. This reuses the sticky session store
+		// as a plain key with a TTL: the key is never handed to account selection,
+		// so it is not counted, limited or balanced as a session.
+		if conversationProvenanceKey != "" && geminiActionProducesThoughtSignatures(action) {
+			provenanceCtx, cancelProvenance := context.WithTimeout(context.WithoutCancel(c.Request.Context()), geminiConversationProvenanceWriteTimeout)
+			if err := h.gatewayService.BindStickySession(provenanceCtx, apiKey.GroupID, conversationProvenanceKey, account.ID); err != nil {
+				reqLog.Warn("gemini.conversation_provenance_save_failed", zap.Int64("account_id", account.ID), zap.Error(err))
+			}
+			cancelProvenance()
 		}
 		reqLog.Debug("gemini.request_completed",
 			zap.Int64("account_id", account.ID),
