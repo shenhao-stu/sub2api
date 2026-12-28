@@ -210,6 +210,7 @@ type FailoverState struct {
 	// Native policy and profit exclusions remain ineligible for this request.
 	nonRetryableAccountIDs map[int64]struct{}
 	agyWorkerFailures      map[int64]struct{}
+	agyQueueSpentMS        map[int64]int
 	selectionRetryPending  bool
 	verifiedQuotaFallback  bool
 	// profitVetoCount 本次请求累计的利润否决次数，用于 maxProfitVetoAttempts 上限。
@@ -299,6 +300,25 @@ func (s *FailoverState) allExclusionsAreNonRetryable() bool {
 		}
 	}
 	return true
+}
+
+// limitAGYRequeue keeps the same peer out of the selection-backoff loop
+// when another full queue window no longer fits. Only a queue refusal can
+// advance the counter. No request is canceled and no retry is added.
+func (s *FailoverState) limitAGYRequeue(account *service.Account, failure *service.UpstreamFailoverError) {
+	wait, limit, budget, ok := failure.AGYQueueWait(account)
+	if !ok {
+		return
+	}
+	if s.agyQueueSpentMS == nil {
+		s.agyQueueSpentMS = make(map[int64]int)
+	}
+	// Clamp scheduler jitter to the advertised window. Never spend an
+	// additional window just because a timer woke a few milliseconds late.
+	s.agyQueueSpentMS[account.ID] += min(wait, limit)
+	if s.agyQueueSpentMS[account.ID]+limit > budget {
+		failure.ExcludeFromRetry = true
+	}
 }
 
 func (s *FailoverState) handleMessagesFailover(ctx context.Context, unscheduler TempUnscheduler, account *service.Account, failure *service.UpstreamFailoverError) FailoverAction {
