@@ -383,7 +383,22 @@ func TestRequestFeatureScanner_StringEnd(t *testing.T) {
 
 // requestFeatureOfficeMediaTypes 和它旁边的前缀表认哪些类型，在这里逐个钉住。
 func TestDetectRequestFeatures_OfficeMediaTypes(t *testing.T) {
-	office := []string{
+	office, other := officeMediaTypeCases()
+	for _, shape := range officeMediaTypeShapes() {
+		t.Run(shape.name, func(t *testing.T) {
+			for _, mime := range office {
+				require.Equal(t, []string{RequestFeatureOfficeDocument}, DetectRequestFeatures([]byte(shape.body(mime))), mime)
+			}
+			for _, mime := range other {
+				require.Empty(t, DetectRequestFeatures([]byte(shape.body(mime))), mime)
+			}
+		})
+	}
+}
+
+// officeMediaTypeCases 里的值直接写进 JSON 字符串，所以可以带转义。
+func officeMediaTypeCases() (office, other []string) {
+	office = []string{
 		// IANA 登记的类型。
 		"application/msword",
 		"application/rtf",
@@ -426,7 +441,7 @@ func TestDetectRequestFeatures_OfficeMediaTypes(t *testing.T) {
 		"application/msword;charset=binary",
 		`\tapplication/rtf `,
 	}
-	other := []string{
+	other = []string{
 		"",
 		"application/pdf",
 		"application/json",
@@ -449,10 +464,16 @@ func TestDetectRequestFeatures_OfficeMediaTypes(t *testing.T) {
 		"x-application/msword",
 		"application/ msword",
 	}
-	shapes := []struct {
-		name string
-		body func(mime string) string
-	}{
+	return office, other
+}
+
+type officeMediaTypeShape struct {
+	name string
+	body func(mime string) string
+}
+
+func officeMediaTypeShapes() []officeMediaTypeShape {
+	return []officeMediaTypeShape{
 		{"gemini mimeType", func(mime string) string {
 			return officeGeminiBody(`{"inlineData":{"mimeType":"` + mime + `","data":"AAAA"}}`)
 		}},
@@ -463,20 +484,15 @@ func TestDetectRequestFeatures_OfficeMediaTypes(t *testing.T) {
 			return officeResponsesBody(`{"type":"input_file","file_data":"data:` + mime + `;base64,AAAA"}`)
 		}},
 	}
-	for _, shape := range shapes {
-		t.Run(shape.name, func(t *testing.T) {
-			for _, mime := range office {
-				require.Equal(t, []string{RequestFeatureOfficeDocument}, DetectRequestFeatures([]byte(shape.body(mime))), mime)
-			}
-			for _, mime := range other {
-				require.Empty(t, DetectRequestFeatures([]byte(shape.body(mime))), mime)
-			}
-		})
-	}
 }
 
-func TestDetectRequestFeatures_OfficeFileNames(t *testing.T) {
-	office := []string{
+func officeFileNameBody(name string) string {
+	return officeResponsesBody(`{"type":"input_file","filename":"` + name + `","file_id":"file-1"}`)
+}
+
+// officeFileNameCases 里的值直接写进 JSON 字符串，所以可以带转义。
+func officeFileNameCases() (office, other []string) {
+	office = []string{
 		"a.doc", "a.docx", "a.docm", "a.dotx", "a.dotm",
 		"a.xls", "a.xlsx", "a.xlsm", "a.xlsb", "a.xlt", "a.xltx", "a.xltm",
 		"a.ppt", "a.pptx", "a.pptm", "a.pps", "a.ppsx", "a.ppsm", "a.potx", "a.potm",
@@ -484,19 +500,22 @@ func TestDetectRequestFeatures_OfficeFileNames(t *testing.T) {
 		"a.rtf",
 		"Q4 报表.XLSX", `C:\\Users\\me\\Desktop\\plan.Pptx`, "dir/sub/a.tar.docx", ` a.docx\t`,
 	}
-	other := []string{
+	other = []string{
 		"", "docx", "a.pdf", "a.docx.pdf", "a.docxx", "a.txt", "a.csv", "a.md", "a.zip",
 		"a.dot", // 也是 Graphviz 的扩展名
 		"a.pot", // 也是 gettext 模板的扩展名
 		"a.docx/", "a.docx.", "a.docx (1)", "a.",
 	}
+	return office, other
+}
+
+func TestDetectRequestFeatures_OfficeFileNames(t *testing.T) {
+	office, other := officeFileNameCases()
 	for _, name := range office {
-		body := officeResponsesBody(`{"type":"input_file","filename":"` + name + `","file_id":"file-1"}`)
-		require.Equal(t, []string{RequestFeatureOfficeDocument}, DetectRequestFeatures([]byte(body)), name)
+		require.Equal(t, []string{RequestFeatureOfficeDocument}, DetectRequestFeatures([]byte(officeFileNameBody(name))), name)
 	}
 	for _, name := range other {
-		body := officeResponsesBody(`{"type":"input_file","filename":"` + name + `","file_id":"file-1"}`)
-		require.Empty(t, DetectRequestFeatures([]byte(body)), name)
+		require.Empty(t, DetectRequestFeatures([]byte(officeFileNameBody(name))), name)
 	}
 
 	longName := strings.Repeat("长", 2000) + ".docx"
@@ -510,8 +529,34 @@ func TestDetectRequestFeatures_OfficeFileNames(t *testing.T) {
 
 // 识别不校验请求体，也不让请求失败：读到不成 JSON 的地方就停，只报在那之前已经认出的附件。
 func TestDetectRequestFeatures_MalformedBody(t *testing.T) {
+	nothing, document := officeMalformedBodies()
+	for name, body := range nothing {
+		t.Run(name, func(t *testing.T) {
+			require.Nil(t, DetectRequestFeatures([]byte(body)))
+		})
+	}
+	for name, body := range document {
+		t.Run(name, func(t *testing.T) {
+			require.Equal(t, []string{RequestFeatureOfficeDocument}, DetectRequestFeatures([]byte(body)))
+		})
+	}
+
+	// 嵌套深度有上限，超过后不再往里看，也不会把栈耗尽。
+	require.Nil(t, DetectRequestFeatures([]byte(officeNestedBody(200))))
+	require.Equal(t, []string{RequestFeatureOfficeDocument}, DetectRequestFeatures([]byte(officeNestedBody(8))))
+	require.Nil(t, DetectRequestFeatures([]byte(strings.Repeat(`{"request":`, 100000)+`{}`+strings.Repeat(`}`, 100000))))
+}
+
+// officeNestedBody 把一个带 Office 文件名的内容块套在 levels 层 content 里。
+func officeNestedBody(levels int) string {
+	return `{"input":[` + strings.Repeat(`{"content":[`, levels) + `{"type":"input_file","filename":"a.docx"}` + strings.Repeat(`]}`, levels) + `]}`
+}
+
+// officeMalformedBodies 返回不成 JSON 或写法少见的请求体：nothing 里的不报特征，
+// document 里的在出问题的地方之前已经带了一份 Office 文档。
+func officeMalformedBodies() (nothing, document map[string]string) {
 	docPart := `{"inlineData":{"mimeType":"application/msword","data":"0M8R4A=="}}`
-	for name, body := range map[string]string{
+	nothing = map[string]string{
 		"empty":                      ``,
 		"blank":                      " \n\t",
 		"null":                       `null`,
@@ -524,12 +569,8 @@ func TestDetectRequestFeatures_MalformedBody(t *testing.T) {
 		"unterminated string before": `{"model":"m,"contents":[{"parts":[` + docPart + `]}]}`,
 		"missing colon":              `{"contents" [{"parts":[` + docPart + `]}]}`,
 		"contents is a string":       `{"contents":"` + strings.ReplaceAll(docPart, `"`, `\"`) + `"}`,
-	} {
-		t.Run(name, func(t *testing.T) {
-			require.Nil(t, DetectRequestFeatures([]byte(body)))
-		})
 	}
-	for name, body := range map[string]string{
+	document = map[string]string{
 		"cut after the mime":           `{"contents":[{"parts":[{"inlineData":{"mimeType":"application/msword","data":"0M8R4A`,
 		"broken after the document":    `{"contents":[{"parts":[` + docPart + `]}],,"generationConfig":}`,
 		"trailing bytes":               officeGeminiBody(docPart) + `}}]garbage`,
@@ -537,33 +578,59 @@ func TestDetectRequestFeatures_MalformedBody(t *testing.T) {
 		"repeated key, document last":  `{"contents":[{"parts":[{"text":"hi"}]}],"contents":[{"parts":[` + docPart + `]}]}`,
 		"repeated key, document first": `{"contents":[{"parts":[` + docPart + `]}],"contents":[{"parts":[{"text":"hi"}]}]}`,
 		"lenient skipped field":        `{"tools":[{"a":}],"contents":[{"parts":[` + docPart + `]}]}`,
-	} {
-		t.Run(name, func(t *testing.T) {
-			require.Equal(t, []string{RequestFeatureOfficeDocument}, DetectRequestFeatures([]byte(body)))
-		})
 	}
-
-	// 嵌套深度有上限，超过后不再往里看，也不会把栈耗尽。
-	deep := strings.Repeat(`{"content":[`, 200) + `{"type":"input_file","filename":"a.docx"}` + strings.Repeat(`]}`, 200)
-	require.Nil(t, DetectRequestFeatures([]byte(`{"input":[`+deep+`]}`)))
-	shallow := strings.Repeat(`{"content":[`, 8) + `{"type":"input_file","filename":"a.docx"}` + strings.Repeat(`]}`, 8)
-	require.Equal(t, []string{RequestFeatureOfficeDocument}, DetectRequestFeatures([]byte(`{"input":[`+shallow+`]}`)))
-	require.Nil(t, DetectRequestFeatures([]byte(strings.Repeat(`{"request":`, 100000)+`{}`+strings.Repeat(`}`, 100000))))
+	return nothing, document
 }
 
 // 入口允许几十 MiB 的请求体。识别只能顺着读一遍：不整体反序列化，也不把附件数据复制出来。
 func TestDetectRequestFeatures_LargeBody(t *testing.T) {
 	const size = 24 << 20
+	for _, tc := range officeLargeBodyCases(size) {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(tc.body())
+			require.Greater(t, len(body), size-1024)
+
+			var before, after runtime.MemStats
+			var features []string
+			fastest := time.Duration(0)
+			runtime.ReadMemStats(&before)
+			for run := 0; run < 5; run++ {
+				started := time.Now()
+				features = DetectRequestFeatures(body)
+				if elapsed := time.Since(started); run == 0 || elapsed < fastest {
+					fastest = elapsed
+				}
+			}
+			runtime.ReadMemStats(&after)
+			allocated := (after.TotalAlloc - before.TotalAlloc) / 5
+			t.Logf("%d bytes: fastest of 5 runs %s, %d bytes allocated per run", len(body), fastest, allocated)
+
+			if tc.want {
+				require.Equal(t, []string{RequestFeatureOfficeDocument}, features)
+			} else {
+				require.Empty(t, features)
+			}
+			// 一份请求体副本就是 24 MiB：分配量远小于它，说明没有复制。耗时上限放得很宽，只防退化成平方。
+			require.Less(t, allocated, uint64(len(body)/16))
+			require.Less(t, fastest, 2*time.Second)
+		})
+	}
+}
+
+type officeLargeBodyCase struct {
+	name string
+	body func() string
+	want bool
+}
+
+// officeLargeBodyCases 返回各种把请求体撑大的写法，size 是填充内容的字节数。
+func officeLargeBodyCases(size int) []officeLargeBodyCase {
 	fill := func(unit string) string { return strings.Repeat(unit, size/len(unit)) }
 	docPart := `{"inlineData":{"mimeType":"` + officeTestDocx + `","data":"UEsDBA=="}}`
 	// Base64 的字符集包含字母和斜杠，附件数据里可能恰好出现这些字样。
 	base64Block := func() string { return fill("QUJDapplication/mswordRC9hfilenameQQ") }
 
-	cases := []struct {
-		name string
-		body func() string
-		want bool
-	}{
+	return []officeLargeBodyCase{
 		{"one large attachment, document last", func() string {
 			return `{"contents":[{"role":"user","parts":[{"inlineData":{"mimeType":"audio/wav","data":"` + base64Block() + `"}},` + docPart + `]}]}`
 		}, true},
@@ -594,35 +661,5 @@ func TestDetectRequestFeatures_LargeBody(t *testing.T) {
 		{"large skipped array of numbers", func() string {
 			return `{"metadata":{"embedding":[` + fill("0.125,") + `0]},"contents":[{"role":"user","parts":[` + docPart + `]}]}`
 		}, true},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			body := []byte(tc.body())
-			require.Greater(t, len(body), size-1024)
-
-			var before, after runtime.MemStats
-			var features []string
-			fastest := time.Duration(0)
-			runtime.ReadMemStats(&before)
-			for run := 0; run < 5; run++ {
-				started := time.Now()
-				features = DetectRequestFeatures(body)
-				if elapsed := time.Since(started); run == 0 || elapsed < fastest {
-					fastest = elapsed
-				}
-			}
-			runtime.ReadMemStats(&after)
-			allocated := (after.TotalAlloc - before.TotalAlloc) / 5
-			t.Logf("%d bytes: fastest of 5 runs %s, %d bytes allocated per run", len(body), fastest, allocated)
-
-			if tc.want {
-				require.Equal(t, []string{RequestFeatureOfficeDocument}, features)
-			} else {
-				require.Empty(t, features)
-			}
-			// 一份请求体副本就是 24 MiB：分配量远小于它，说明没有复制。耗时上限放得很宽，只防退化成平方。
-			require.Less(t, allocated, uint64(len(body)/16))
-			require.Less(t, fastest, 2*time.Second)
-		})
 	}
 }

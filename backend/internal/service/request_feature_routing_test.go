@@ -11,16 +11,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestDetectRequestFeatures_OfficeDocument(t *testing.T) {
+type officeBaselineCase struct {
+	name string
+	body string
+	want bool
+}
+
+func officeBaselineCases() []officeBaselineCase {
 	const docx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 	const xlsx = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 	// Base64 的字符集包含字母和斜杠，附件数据里可能恰好出现这些字样。
 	filler := strings.Repeat("QUJDapplication/mswordRC9hfilenameQQ", 4000)
-	cases := []struct {
-		name string
-		body string
-		want bool
-	}{
+	return []officeBaselineCase{
 		{"gemini inlineData docx", `{"contents":[{"role":"user","parts":[{"inlineData":{"mimeType":"` + docx + `","data":"UEsDBA=="}},{"text":"读一下"}]}]}`, true},
 		{"gemini snake case xlsx", `{"contents":[{"parts":[{"inline_data":{"mime_type": "` + xlsx + `","data":"UEsDBA=="}}]}]}`, true},
 		{"gemini legacy doc", `{"contents":[{"parts":[{"inlineData":{"mimeType":"application/msword","data":"0M8R4A=="}}]}]}`, true},
@@ -51,7 +53,10 @@ func TestDetectRequestFeatures_OfficeDocument(t *testing.T) {
 		{"truncated body", `{"contents":[{"parts":[{"inlineData":{"mimeType":"application/vnd.openxmlformats-officedocument.`, false},
 		{"empty", ``, false},
 	}
-	for _, tc := range cases {
+}
+
+func TestDetectRequestFeatures_OfficeDocument(t *testing.T) {
+	for _, tc := range officeBaselineCases() {
 		t.Run(tc.name, func(t *testing.T) {
 			features := DetectRequestFeatures([]byte(tc.body))
 			if tc.want {

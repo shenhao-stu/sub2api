@@ -111,7 +111,8 @@ func DetectRequestFeatures(body []byte) []string {
 	return nil
 }
 
-// Office 文档的 MIME。比较前已做 JSON 解码、去两侧空白、去掉分号后的参数，且不分大小写。
+// Office 文档的 MIME。比较前已做 JSON 解码、去两侧空白、去掉分号后的参数，且不分 ASCII
+// 字母的大小写。表里的值一律小写。
 var (
 	// 以这些前缀开头、后面还有子类型的都算。
 	requestFeatureOfficeMediaTypeFamilies = [][]byte{
@@ -140,8 +141,8 @@ var (
 		[]byte("application/mspowerpoint"),
 		[]byte("application/x-mspowerpoint"),
 	}
-	// 文件名与链接路径的扩展名，不分大小写。.dot 与 .pot 同时是 Graphviz 与 gettext 的
-	// 扩展名，不收。
+	// 文件名与链接路径的扩展名，不分 ASCII 字母的大小写。.dot 与 .pot 同时是 Graphviz 与
+	// gettext 的扩展名，不收。
 	requestFeatureOfficeExtensions = [][]byte{
 		[]byte(".doc"), []byte(".docx"), []byte(".docm"), []byte(".dotx"), []byte(".dotm"),
 		[]byte(".xls"), []byte(".xlsx"), []byte(".xlsm"), []byte(".xlsb"), []byte(".xlt"), []byte(".xltx"), []byte(".xltm"),
@@ -559,15 +560,17 @@ func requestFeatureDecodeString(raw []byte, limit int) (decoded []byte, complete
 			}
 			i += size
 			if utf16.IsSurrogate(r) {
+				// 与 encoding/json 一致：后面紧跟着能配成一对的 \uXXXX 才一起读掉，否则这半个
+				// 代理记成 U+FFFD，后面的转义照常另算。
+				pair := utf8.RuneError
 				if i+2 < len(raw) && raw[i+1] == '\\' && raw[i+2] == 'u' {
-					if low, lowSize := requestFeatureDecodeHex4(raw[i+3:]); lowSize > 0 && utf16.IsSurrogate(low) {
-						r = utf16.DecodeRune(r, low)
-						i += 2 + lowSize
+					if low, lowSize := requestFeatureDecodeHex4(raw[i+3:]); lowSize > 0 {
+						if pair = utf16.DecodeRune(r, low); pair != utf8.RuneError {
+							i += 2 + lowSize
+						}
 					}
 				}
-				if utf16.IsSurrogate(r) {
-					r = utf8.RuneError
-				}
+				r = pair
 			}
 			decoded = utf8.AppendRune(decoded, r)
 		default:
@@ -610,16 +613,34 @@ func requestFeatureOfficeMediaType(value []byte) bool {
 	}
 	value = bytes.TrimSpace(value)
 	for _, mediaType := range requestFeatureOfficeMediaTypes {
-		if bytes.EqualFold(value, mediaType) {
+		if requestFeatureEqualFold(value, mediaType) {
 			return true
 		}
 	}
 	for _, family := range requestFeatureOfficeMediaTypeFamilies {
-		if len(value) > len(family) && bytes.EqualFold(value[:len(family)], family) {
+		if len(value) > len(family) && requestFeatureEqualFold(value[:len(family)], family) {
 			return requestFeatureMediaTypeTokens(value[len(family):])
 		}
 	}
 	return false
+}
+
+// requestFeatureEqualFold 报告 value 与全小写的 lower 是否只差 ASCII 字母的大小写。MIME、
+// data: 和扩展名里不分大小写的只有 ASCII 字母；bytes.EqualFold 按 Unicode 折叠，会把
+// U+017F（长 s）、U+212A（开尔文符号）也当成 s、k。
+func requestFeatureEqualFold(value, lower []byte) bool {
+	if len(value) != len(lower) {
+		return false
+	}
+	for i, c := range value {
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lower[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func requestFeatureMediaTypeTokens(value []byte) bool {
@@ -647,7 +668,7 @@ func requestFeatureOfficeDataURLPrefix(value []byte) bool {
 // 写完就到头了，ok 为 false。
 func requestFeatureDataURLMediaType(value []byte) (mediaType []byte, ok bool) {
 	value = bytes.TrimLeft(value, " \t\r\n")
-	if len(value) < len(requestFeatureDataURLScheme) || !bytes.EqualFold(value[:len(requestFeatureDataURLScheme)], requestFeatureDataURLScheme) {
+	if len(value) < len(requestFeatureDataURLScheme) || !requestFeatureEqualFold(value[:len(requestFeatureDataURLScheme)], requestFeatureDataURLScheme) {
 		return nil, false
 	}
 	value = value[len(requestFeatureDataURLScheme):]
@@ -671,7 +692,7 @@ func requestFeatureOfficeFileName(name []byte) bool {
 		return false
 	}
 	for _, extension := range requestFeatureOfficeExtensions {
-		if bytes.EqualFold(name[dot:], extension) {
+		if requestFeatureEqualFold(name[dot:], extension) {
 			return true
 		}
 	}
