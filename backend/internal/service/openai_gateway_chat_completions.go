@@ -287,6 +287,11 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 			return nil, fmt.Errorf("convert chat completions to responses: %w", err)
 		}
 		responsesReq.Model = upstreamModel
+		// 历史里别的上游签发的工具调用编号可能超过 Responses 的 64 字符上限，GPT 上游会以
+		// 400 拒绝整笔请求。Codex 协议账号在后面的转换里另行归一。
+		if !account.UsesOpenAICodexProtocol() && openAIResponsesEnforcesCallIDLimit(upstreamModel) {
+			responsesReq.Input = limitResponsesInputCallIDs(responsesReq.Input)
+		}
 		normalizeResponsesRequestServiceTier(responsesReq)
 		responsesBody, err = json.Marshal(responsesReq)
 		if err != nil {

@@ -111,6 +111,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 
 	setOpsRequestContext(c, reqModel, reqStream)
 	setOpsEndpointContext(c, "", int16(service.RequestTypeFromLegacy(reqStream, false)))
+	applyRequestFeatureRouting(c, reqLog, body)
 
 	auditProtocol := service.ContentModerationProtocolOpenAIChat
 	if service.IsResponsesShapedChatRequest(body) {
