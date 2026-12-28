@@ -612,7 +612,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 				// 反序列化后 AccountGroups 字段为空，导致 isAccountInGroup 永远返回 false。
 				platformOK := s.gatewaySchedulingPlatformMatchesAccount(ctx, account, platform, useMixed)
 				profitOK := s.isGatewayAccountProfitEligible(ctx, account)
-				modelSupported := requestedModel == "" || s.gatewaySchedulingModelSupported(ctx, account, requestedModel)
+				modelSupported := s.gatewaySchedulingModelSupported(ctx, account, requestedModel)
 				channelOK := !isChannelRestricted(account)
 				modelSchedulable := s.isAccountSchedulableForModelSelection(ctx, account, requestedModel)
 				quotaOK := s.isAccountSchedulableForQuota(account)
@@ -733,7 +733,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 		if !s.gatewaySchedulingPlatformMatchesAccount(ctx, acc, platform, useMixed) {
 			continue
 		}
-		if requestedModel != "" && !s.gatewaySchedulingModelSupported(ctx, acc, requestedModel) {
+		if !s.gatewaySchedulingModelSupported(ctx, acc, requestedModel) {
 			continue
 		}
 		if isChannelRestricted(acc) {
@@ -1395,12 +1395,16 @@ func (s *GatewayService) gatewaySchedulingPlatformMatchesAccount(ctx context.Con
 // isModelSupportedByAccountWithContext 保留 Antigravity thinking 后缀、Bedrock
 // 模型解析与 OpenAI 退役订阅模型等平台能力校验；单平台请求保持原语义不变。
 func (s *GatewayService) gatewaySchedulingModelSupported(ctx context.Context, account *Account, requestedModel string) bool {
-	if account == nil || requestedModel == "" {
+	if account == nil {
 		return true
 	}
 	// 请求带有账号声明承接不了的特征（如兜底上游读不了的 Office 文档）时跳过它。
+	// 这一条与模型无关，排在空模型名的放行之前。
 	if vetoed, _ := requestFeatureVetoReason(ctx, account); vetoed {
 		return false
+	}
+	if requestedModel == "" {
+		return true
 	}
 	if GenericCompositePoolActive(ctx) {
 		claimModel := requestedModel
@@ -2320,7 +2324,7 @@ func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context, 
 						_ = s.cache.DeleteSessionAccountID(ctx, derefGroupID(groupID), sessionHash)
 						markStickySelectionCleared(ctx)
 					}
-					if !clearSticky && s.isGatewayAccountProfitEligible(ctx, account) && s.isAccountInGroup(account, groupID) && s.gatewaySchedulingPlatformMatchesAccount(ctx, account, platform, false) && (requestedModel == "" || s.gatewaySchedulingModelSupported(ctx, account, requestedModel)) && s.isAccountSchedulableForModelSelection(ctx, account, requestedModel) && s.isAccountSchedulableForQuota(account) && s.isAccountSchedulableForWindowCost(ctx, account, true) && s.isAccountSchedulableForRPM(ctx, account, true) {
+					if !clearSticky && s.isGatewayAccountProfitEligible(ctx, account) && s.isAccountInGroup(account, groupID) && s.gatewaySchedulingPlatformMatchesAccount(ctx, account, platform, false) && s.gatewaySchedulingModelSupported(ctx, account, requestedModel) && s.isAccountSchedulableForModelSelection(ctx, account, requestedModel) && s.isAccountSchedulableForQuota(account) && s.isAccountSchedulableForWindowCost(ctx, account, true) && s.isAccountSchedulableForRPM(ctx, account, true) {
 						return account, nil
 					}
 				}
@@ -2369,7 +2373,7 @@ func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context, 
 				fmt.Sprintf("Privacy not set, required by group [%s]", schedGroup.Name))
 			continue
 		}
-		if requestedModel != "" && !s.gatewaySchedulingModelSupported(ctx, acc, requestedModel) {
+		if !s.gatewaySchedulingModelSupported(ctx, acc, requestedModel) {
 			continue
 		}
 		if needsUpstreamCheck && s.isUpstreamModelRestrictedByChannel(ctx, *groupID, acc, requestedModel) {
