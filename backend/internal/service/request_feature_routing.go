@@ -87,6 +87,13 @@ func requestFeatureVetoReason(ctx context.Context, account *Account) (bool, stri
 	return false, ""
 }
 
+// requestFeaturesSupportedBy 报告账号能否承接本次请求带的特征。不经过
+// gatewaySchedulingModelSupported 的选号路径用它单独判。
+func requestFeaturesSupportedBy(ctx context.Context, account *Account) bool {
+	vetoed, _ := requestFeatureVetoReason(ctx, account)
+	return !vetoed
+}
+
 // DetectRequestFeatures 从请求体识别选号需要知道的特征。对 Gemini 原生、Chat Completions、
 // Responses、Messages 四种请求体通用。
 //
