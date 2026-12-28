@@ -10,7 +10,9 @@ import (
 	"errors"
 	"io"
 	"regexp"
+	"strconv"
 	"strings"
+	"unicode"
 )
 
 // 参照实现：用 encoding/json 把请求体整个解出来，再按 requestBodyCarriesOfficeDocument 的
@@ -96,6 +98,8 @@ const (
 	officeRefPart
 	officeRefAttachment
 	officeRefFunctionResponse
+	officeRefPrompt
+	officeRefPromptVariables
 )
 
 // officeReference 按规则走一遍解出来的树。扫描器对键名、类型、文件名和链接各自只读开头
@@ -271,12 +275,24 @@ func (r *officeReference) object(object officeRefObject, depth int, node officeR
 				found = r.list(member.value, depth, officeRefPart)
 			case "request", "requests", "generatecontentrequest", "generate_content_request":
 				found = r.list(member.value, depth, officeRefRoot)
+			case "prompt":
+				// Responses 的提示词模板。它是对象时才有 variables。
+				found = isObject && r.list(member.value, depth, officeRefPrompt)
 			}
 
 		case officeRefFunctionResponse:
 			if key == "parts" {
 				found = r.list(member.value, depth, officeRefPart)
 			}
+
+		case officeRefPrompt:
+			if key == "variables" {
+				found = isObject && r.list(member.value, depth, officeRefPromptVariables)
+			}
+
+		case officeRefPromptVariables:
+			// 变量叫什么都行，值是一个内容块。
+			found = r.list(member.value, depth, officeRefPart)
 
 		case officeRefPart:
 			switch key {
@@ -313,7 +329,7 @@ func (r *officeReference) object(object officeRefObject, depth int, node officeR
 				found = isText && r.mediaType(text)
 			case "filename", "file_name", "displayname", "display_name":
 				found = isText && r.fileName(text)
-			case "name":
+			case "name", "title":
 				if isText && r.fileName(text) {
 					named = true
 				}
@@ -321,7 +337,7 @@ func (r *officeReference) object(object officeRefObject, depth int, node officeR
 
 		case officeRefAttachment:
 			switch key {
-			case "mimetype", "mime_type", "media_type":
+			case "mimetype", "mime_type", "media_type", "format":
 				found = isText && r.mediaType(text)
 			case "filename", "file_name", "displayname", "display_name", "name":
 				found = isText && r.fileName(text)
@@ -359,6 +375,9 @@ var (
 		"application/x-msword": true, "application/vnd.ms-word": true, "application/msword-template": true,
 		"application/msexcel": true, "application/x-msexcel": true,
 		"application/powerpoint": true, "application/mspowerpoint": true, "application/x-mspowerpoint": true,
+		"application/x-rtf": true, "text/richtext": true, "application/excel": true, "application/x-excel": true,
+		"application/doc": true, "application/vnd.ms-office": true, "application/x-tika-msoffice": true,
+		"application/x-tika-ooxml": true, "application/x-ole-storage": true,
 	}
 	officeRefMediaTypeFamilies = []string{
 		"application/vnd.openxmlformats-officedocument.",
@@ -367,6 +386,7 @@ var (
 		"application/vnd.ms-excel.",
 		"application/vnd.ms-powerpoint.",
 		"application/vnd.ms-word.",
+		"application/wps-office.",
 	}
 	officeRefSubtypeRest = regexp.MustCompile(`^[a-z0-9.+_-]+$`)
 	officeRefExtensions  = map[string]bool{
@@ -375,7 +395,12 @@ var (
 		".ppt": true, ".pptx": true, ".pptm": true, ".pps": true, ".ppsx": true, ".ppsm": true, ".potx": true, ".potm": true,
 		".odt": true, ".ods": true, ".odp": true, ".ott": true, ".ots": true, ".otp": true,
 		".rtf": true,
+		".xla": true, ".xlam": true, ".ppam": true, ".sldx": true, ".sldm": true,
+		".fodt": true, ".fods": true, ".fodp": true, ".wps": true, ".et": true, ".dps": true,
 	}
+	officeRefPercentEscape = regexp.MustCompile(`%[0-9A-Fa-f]{2}`)
+	// 链接开头的 scheme://authority 或 //authority，前面可以有空白。authority 到下一个斜杠为止。
+	officeRefAuthority = regexp.MustCompile(`^[ \t\r\n]*(?:[A-Za-z][A-Za-z0-9+.-]*:)?//[^/]*`)
 )
 
 // officeRefLower 只把 ASCII 字母变成小写：MIME 和扩展名里不分大小写的只有它们。
@@ -422,10 +447,37 @@ func officeRefDataURLType(value string) (mediaType string, ok bool) {
 	return value[:end], true
 }
 
+// officeRefIsFileName 报告 name 的扩展名是否在表里。两头的空白和引号、结尾的点不算名字的
+// 一部分。
 func officeRefIsFileName(name string) bool {
-	name = strings.TrimSpace(name)
+	padding := func(r rune) bool { return unicode.IsSpace(r) || r == '"' || r == '\'' }
+	name = strings.TrimLeftFunc(name, padding)
+	name = strings.TrimRightFunc(name, func(r rune) bool { return padding(r) || r == '.' })
 	dot := strings.LastIndex(name, ".")
 	return dot >= 0 && officeRefExtensions[officeRefLower(name[dot:])]
+}
+
+// officeRefPercentDecode 把 %XX 换成对应的字节，写得不对的 % 原样留着。
+func officeRefPercentDecode(text string) string {
+	return officeRefPercentEscape.ReplaceAllStringFunc(text, func(escape string) string {
+		value, _ := strconv.ParseUint(escape[1:], 16, 8)
+		return string([]byte{byte(value)})
+	})
+}
+
+// officeRefHasAuthority 报告链接是不是以主机名开头的（https://host、//host）。
+func officeRefHasAuthority(link string) bool {
+	return officeRefAuthority.MatchString(link)
+}
+
+// officeRefLinkName 取链接路径里的文件名：主机名不是路径，先去掉；结尾的斜杠不算，最后一段
+// 分号之前的部分，解掉百分号编码。path 是链接里 ? 和 # 之前的部分。
+func officeRefLinkName(path string) string {
+	path = strings.TrimPrefix(path, officeRefAuthority.FindString(path))
+	path = strings.TrimRight(path, "/")
+	segment := path[strings.LastIndex(path, "/")+1:]
+	segment, _, _ = strings.Cut(segment, ";")
+	return officeRefPercentDecode(segment)
 }
 
 func (r *officeReference) mediaType(text officeRefString) bool {
@@ -473,11 +525,34 @@ func (r *officeReference) link(text officeRefString) bool {
 	if len(text.raw) > requestFeatureMaxNameBytes {
 		r.beyondLimits = true
 	}
-	value, _, _ = strings.Cut(value, "#")
-	path, _, hasQuery := strings.Cut(value, "?")
-	segment := path[strings.LastIndex(path, "/")+1:]
-	if strings.Contains(segment, ".") {
-		return officeRefIsFileName(segment)
+	return officeRefIsLink(value, 0)
+}
+
+// officeRefIsLink 报告一个链接里有没有 Office 的文件名。片段不看。文件名在路径的最后一段
+// 里，或者在查询串某个参数的值里：值本身可以是文件名（它不是以主机名开头的链接时，问号之前
+// 的部分），也可以是另一个链接，最多套三层。
+func officeRefIsLink(link string, depth int) bool {
+	link, _, _ = strings.Cut(link, "#")
+	path, query, _ := strings.Cut(link, "?")
+	if officeRefIsFileName(officeRefLinkName(path)) {
+		return true
 	}
-	return hasQuery && officeRefIsFileName(value)
+	if depth >= 3 {
+		return false
+	}
+	for _, parameter := range strings.FieldsFunc(query, func(r rune) bool { return r == '&' || r == ';' }) {
+		if _, assigned, ok := strings.Cut(parameter, "="); ok {
+			parameter = assigned
+		}
+		parameter = officeRefPercentDecode(strings.ReplaceAll(parameter, "+", " "))
+		if !officeRefHasAuthority(parameter) {
+			if name, _, _ := strings.Cut(parameter, "?"); officeRefIsFileName(name) {
+				return true
+			}
+		}
+		if officeRefIsLink(parameter, depth+1) {
+			return true
+		}
+	}
+	return false
 }

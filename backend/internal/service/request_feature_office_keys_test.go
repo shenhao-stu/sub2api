@@ -160,6 +160,8 @@ func TestDetectRequestFeatures_OfficeKeyCaseKeepsVerdict(t *testing.T) {
 	for index := 0; index < len(payloadPlain); index += 5 {
 		plain = append(plain, payloadPlain[index])
 	}
+	fieldCarries, fieldPlain := officeFieldBodies()
+	carries, plain = append(carries, fieldCarries...), append(plain, fieldPlain...)
 
 	rng := rand.New(rand.NewSource(20261229))
 	asciiUpper := func(key string) string {
@@ -245,12 +247,11 @@ func officeEncodePlainKeys(rng *rand.Rand, value any) []byte {
 // 请求体最前面的一个 UTF-8 BOM 跳过，其余照常。
 func TestDetectRequestFeatures_LeadingBOM(t *testing.T) {
 	const bom = "\uFEFF"
-	carries, plain := officeExpectedBodies()
-	payloadCarries, payloadPlain := officePayloadBodies()
+	carries, plain := officeAllExpectedBodies()
 	for _, set := range []struct {
 		want   bool
 		bodies []string
-	}{{true, carries}, {true, payloadCarries}, {false, plain}, {false, payloadPlain}} {
+	}{{true, carries}, {false, plain}} {
 		for _, body := range set.bodies {
 			for _, prefixed := range []string{bom + body, bom + "\r\n " + body} {
 				got := DetectRequestFeatures([]byte(prefixed)) != nil

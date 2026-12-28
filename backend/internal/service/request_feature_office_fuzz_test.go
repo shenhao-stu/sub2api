@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"maps"
 	"math/rand"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -34,8 +35,8 @@ import (
 //
 // 发现的失败输入会写进 testdata/fuzz/FuzzDetectRequestFeatures/，之后每次 go test 都会重放。
 
-// officeExpectedBodies 汇总其他测试里写明了结论的请求体。内容嗅探那张表另算，见
-// officePayloadBodies：它有一千多份，全拿来当模糊测试的种子，光过一遍种子就要半分钟。
+// officeExpectedBodies 汇总其他测试里写明了结论的请求体。几张成百上千份的大表另算，见
+// officeAllExpectedBodies。
 func officeExpectedBodies() (carries, plain []string) {
 	protocolCarries, protocolPlain := officeProtocolGroups()
 	keyCarries, keyPlain := officeKeyCaseGroups()
@@ -82,6 +83,15 @@ func officeExpectedBodies() (carries, plain []string) {
 	return carries, plain
 }
 
+// officeAllExpectedBodies 是写明了结论的全部请求体：officeExpectedBodies 加上内容嗅探的表，
+// 以及类型、文件名、链接放到各个位置上的表。
+func officeAllExpectedBodies() (carries, plain []string) {
+	carries, plain = officeExpectedBodies()
+	payloadCarries, payloadPlain := officePayloadBodies()
+	fieldCarries, fieldPlain := officeFieldBodies()
+	return slices.Concat(carries, payloadCarries, fieldCarries), slices.Concat(plain, payloadPlain, fieldPlain)
+}
+
 // officeDetectSeedBodies 返回其他测试里用到的全部请求体，含不成 JSON 的那些。撑大请求体的
 // 几种写法取 2 KiB 的版本：24 MiB 的原样拿来当种子，变异一次的开销太大。
 func officeDetectSeedBodies() []string {
@@ -96,15 +106,21 @@ func officeDetectSeedBodies() []string {
 	return append(bodies, officeNestedBody(8), officeNestedBody(31), officeNestedBody(200))
 }
 
-// officePayloadSeedBodies 从内容嗅探的表里每隔几份取一份当种子：各种文件、位置和写法都有。
-func officePayloadSeedBodies() []string {
-	carries, plain := officePayloadBodies()
+// officeSampledSeedBodies 从那几张大表里每隔几份取一份当种子：各种文件、位置和写法都有。
+// 全拿来的话，模糊测试光过一遍种子就要半分钟。
+func officeSampledSeedBodies() []string {
 	var seeds []string
-	for index, body := range slices.Concat(carries, plain) {
-		if index%7 == 0 {
-			seeds = append(seeds, body)
+	sample := func(every int, carries, plain []string) {
+		for index, body := range slices.Concat(carries, plain) {
+			if index%every == 0 {
+				seeds = append(seeds, body)
+			}
 		}
 	}
+	payloadCarries, payloadPlain := officePayloadBodies()
+	sample(7, payloadCarries, payloadPlain)
+	fieldCarries, fieldPlain := officeFieldBodies()
+	sample(5, fieldCarries, fieldPlain)
 	return seeds
 }
 
@@ -141,7 +157,7 @@ func FuzzDetectRequestFeatures(f *testing.F) {
 			f.Add([]byte(seed[:rng.Intn(len(seed))]))
 		}
 	}
-	for _, seed := range officePayloadSeedBodies() {
+	for _, seed := range officeSampledSeedBodies() {
 		f.Add([]byte(seed))
 	}
 	f.Fuzz(func(t *testing.T, body []byte) {
@@ -159,7 +175,8 @@ func FuzzDetectRequestFeatures(f *testing.F) {
 func TestDetectRequestFeatures_TruncatedBodies(t *testing.T) {
 	rng := rand.New(rand.NewSource(20261229))
 	payloadCarries, payloadPlain := officePayloadBodies()
-	seeds, prefixes := slices.Concat(officeDetectSeedBodies(), payloadCarries, payloadPlain), 0
+	fieldCarries, fieldPlain := officeFieldBodies()
+	seeds, prefixes := slices.Concat(officeDetectSeedBodies(), payloadCarries, payloadPlain, fieldCarries, fieldPlain), 0
 	for _, seed := range seeds {
 		body := []byte(seed)
 		whole := DetectRequestFeatures(body) != nil
@@ -193,9 +210,7 @@ func TestDetectRequestFeatures_TruncatedBodies(t *testing.T) {
 
 // 参照实现自己先要对：其他测试里写明了结论的请求体，它得出的结论必须和写明的一样。
 func TestOfficeReference_AgreesWithExpectedBodies(t *testing.T) {
-	carries, plain := officeExpectedBodies()
-	payloadCarries, payloadPlain := officePayloadBodies()
-	carries, plain = slices.Concat(carries, payloadCarries), slices.Concat(plain, payloadPlain)
+	carries, plain := officeAllExpectedBodies()
 	compared := 0
 	for _, set := range []struct {
 		want   bool
@@ -319,9 +334,13 @@ var (
 		"application/vnd.oasis.opendocument.text", "application/x-vnd.oasis.opendocument.spreadsheet",
 		"application/vnd.ms-excel.sheet.macroEnabled.12", "application/vnd.ms-word.document.macroEnabled.12",
 		"application/x-msexcel", "application/mspowerpoint", "application/msword-template", "application/vnd.ms-word",
+		"application/x-rtf", "text/richtext", "application/excel", "application/x-excel", "application/doc",
+		"application/vnd.ms-office", "application/x-tika-msoffice", "application/x-tika-ooxml", "application/x-ole-storage",
+		"application/wps-office.docx", "application/wps-office.et",
 
 		"application/pdf", "image/png", "audio/wav", "text/plain", "application/json", "application/octet-stream",
-		"application/zip", "text/richtext", "application/rtf+xml", "application/mswordx", "application/vnd.ms-works",
+		"application/zip", "application/rtf+xml", "application/mswordx", "application/vnd.ms-works",
+		"application/wps-office", "application/wps-office.", "application/vnd.ms-officex", "text/richtext+xml", "application/docs",
 		"application/vnd.ms-excelx", "application/vnd.ms-outlook", "application/vnd.openxmlformats-officedocument.",
 		"application/vnd.openxmlformats-package.relationships+xml", "x-application/msword", "application/ msword",
 		"application/pdf", "image/png", "image/jpeg", "",
@@ -329,9 +348,12 @@ var (
 	officeGenFileNames = []string{
 		"report.docx", "a.doc", "Q4 报表.XLSX", "slides.pptx", "book.xlsm", "notes.odt", "memo.rtf", "show.ppsx",
 		".docx", "archive.tar.docx", "sheet.xls", "deck.ppt", "list.ods",
+		"addin.xlam", "old.xla", "one.sldx", "tools.ppam", "flat.fodt", "文字.wps", "表格.et", "演示.dps",
+		"a.docx.", "a.docx. .", `"report.docx"`, `'a.xls'`, `"a.rtf".`,
 
-		"report.pdf", "notes.txt", "photo.png", "docx", "report.docx.pdf", "a.docx.", "a.dot", "a.pot", "report",
+		"report.pdf", "notes.txt", "photo.png", "docx", "report.docx.pdf", "a.dot", "a.pot", "report",
 		"a.docxx", "data.csv", "", "a.docx/", "dir.docx/readme", "report.pdf", "scan.jpg",
+		"a.fodg", "a.etc", "a.dot.", `"a.pdf"`, `a.docx".pdf`, "a.xl", "...", "example.com",
 	}
 	officeGenTypes = []string{
 		"text", "image_url", "file", "input_file", "input_text", "input_image", "document", "image", "tool_use",
@@ -345,7 +367,8 @@ var (
 		"inlineData", "inline_data", "fileData", "file", "input_file", "source", "file_data", "image_url", "file_url",
 		"file_id", "type", "mimeType", "mime_type", "media_type", "filename", "file_name", "displayName", "display_name",
 		"name", "url", "fileUri", "file_uri", "data", "text",
-		"title", "mediaType", "args", "response", "arguments", "tools", "metadata", "Contents", "PARTS", "mime type", "",
+		"title", "format", "prompt", "variables",
+		"mediaType", "args", "response", "arguments", "tools", "metadata", "Contents", "PARTS", "mime type", "",
 	}
 	officeGenSpaces = []string{" ", "\t", "\n", "\r\n", "  ", "\u00a0", "\u3000", "\u2003"}
 )
@@ -383,6 +406,10 @@ func (g *officeBodyGenerator) mangle(value string) string {
 	}
 	if g.chance(3) {
 		value += g.pick("x", ".", "/", "é", "\xff", "\u200b")
+	}
+	if g.chance(4) {
+		// 引号和结尾的点：文件名取扩展名之前会去掉，类型不会。
+		value = g.pick(`"`, `'`, "") + value + g.pick(`"`, `'`, ".", "..", `".`, ". ")
 	}
 	return value
 }
@@ -458,25 +485,99 @@ func (g *officeBodyGenerator) dataURL() string {
 	return scheme + g.mediaType() + separator + g.payload()
 }
 
+// linkName 是链接路径的最后一段：一个文件名，偶尔换成百分号编码，带上分号参数或结尾的斜杠。
+func (g *officeBodyGenerator) linkName() string {
+	name := g.fileName()
+	switch n := g.rng.Intn(100); {
+	case n < 8:
+		return strings.ReplaceAll(name, ".", g.pick("%2E", "%2e"))
+	case n < 16:
+		return url.PathEscape(name)
+	case n < 20:
+		// 编码两遍的只解一遍，解出来的不是文件名。
+		return url.PathEscape(url.PathEscape(name))
+	case n < 25:
+		return name + g.pick("%20", "%", "%2", "%zz", "%00.png", "%2Fx", "%2f")
+	case n < 33:
+		return name + g.pick(";v=1", ";jsessionid=abc.def", ";", ";name=a.docx", ";a.docx/")
+	case n < 43:
+		return name + g.pick("/", "//", "/ ", "/.")
+	}
+	return name
+}
+
+// queryValue 是查询串里一个参数的值：文件名、另一个链接、Content-Disposition，或者不相干的东西。
+func (g *officeBodyGenerator) queryValue() string {
+	switch n := g.rng.Intn(100); {
+	case n < 30:
+		return g.fileName()
+	case n < 45:
+		return url.QueryEscape(g.fileName())
+	case n < 55:
+		return url.QueryEscape("https://files.example/" + g.linkName() + g.pick("", "?sig=abc&e=1", "#p"))
+	case n < 63:
+		return "https://files.example/" + g.linkName()
+	case n < 73:
+		return url.QueryEscape(g.pick(`attachment; filename="`, `inline;filename=`, `attachment; filename*=UTF-8''`) + g.fileName() + g.pick(`"`, ""))
+	case n < 80:
+		if g.chance(50) {
+			return url.QueryEscape(g.hostLink())
+		}
+		return g.hostLink()
+	case n < 90:
+		return g.pick("1", "abc.def", "", "docx", "a%2", "true", "+", "%", "example.com")
+	}
+	return g.mediaType()
+}
+
+func (g *officeBodyGenerator) query() string {
+	parameters := []string{}
+	for count := 1 + g.rng.Intn(3); count > 0; count-- {
+		switch g.rng.Intn(8) {
+		case 0:
+			parameters = append(parameters, g.queryValue())
+		case 1:
+			// 文件名写在参数名的位置上，不算。
+			parameters = append(parameters, g.fileName()+"="+g.pick("1", ""))
+		default:
+			parameters = append(parameters, g.pick("file", "name", "src", "url", "sig", "v", "response-content-disposition")+"="+g.queryValue())
+		}
+	}
+	return "?" + strings.Join(parameters, g.pick("&", "&", "&", ";"))
+}
+
+// hostLink 是一个主机名长得像文件名的链接：有的没有路径，有的路径或查询串里另有文件名。
+func (g *officeBodyGenerator) hostLink() string {
+	host := g.pick("example.et", "cdn.gov.et", "u:p@example.et:8443", "files.example.wps", "report.docx", "[::1]:8443", "")
+	prefix := g.pick("https://", "https://", "HTTPS://", "//", "gs://", " https://", "https:/", "https:", "", "svn+ssh://")
+	suffix := g.pick("", "", "/", "//", "?x=1", "#a.docx", "/a.et", "/"+g.linkName(), "?file="+g.fileName(), "/dir/", ";a.docx")
+	return prefix + host + suffix
+}
+
 func (g *officeBodyGenerator) link() string {
 	var value string
-	switch g.rng.Intn(8) {
+	switch g.rng.Intn(9) {
 	case 0, 1, 2:
 		return g.dataURL()
+	case 8:
+		value = g.hostLink()
 	case 3, 4:
-		value = "https://files.example/" + g.pick("", "a/b/", "v1.2/", "docs.docx/") + g.fileName()
+		value = "https://files.example/" + g.pick("", "a/b/", "v1.2/", "docs.docx/") + g.linkName()
 	case 5:
-		value = "https://files.example/download?file=" + g.fileName()
+		value = "https://files.example/" + g.pick("download", "thumbnail", "export.pdf", "v1/files/abc") + g.query()
 	case 6:
-		value = g.pick("gs://bucket/", "https://generativelanguage.googleapis.com/v1beta/files/", "file:///tmp/") + g.pick("abc123", g.fileName())
+		value = g.pick("gs://bucket/", "https://generativelanguage.googleapis.com/v1beta/files/", "file:///tmp/") + g.pick("abc123", g.linkName())
 	default:
 		value = g.fileName()
 	}
-	if g.chance(25) {
+	switch n := g.rng.Intn(100); {
+	case n < 15:
 		value += g.pick("?sig=abc", "?x=1&name=", "?", "?download=1&file=") + g.pick("", g.fileName())
+	case n < 30:
+		value += g.query()
 	}
 	if g.chance(15) {
-		value += "#" + g.pick("page=2", "", g.fileName())
+		value += "#" + g.pick("page=2", "", g.fileName(), "?file="+g.fileName())
 	}
 	return value
 }
@@ -698,6 +799,10 @@ func (g *officeBodyGenerator) inputFile(object officeRefObject) officeRefObject 
 	if g.chance(30) {
 		object = append(object, officeRefMember{key: "file_id", value: "file-abc123"})
 	}
+	if g.chance(15) {
+		// 经 LiteLLM 转发的请求把类型放在 format 里。
+		object = append(object, officeRefMember{key: "format", value: g.mediaType()})
+	}
 	return object
 }
 
@@ -803,10 +908,43 @@ func (g *officeBodyGenerator) responsesBody() officeRefObject {
 	if g.chance(30) {
 		body = append(body, officeRefMember{key: "tools", value: g.junk(4)})
 	}
-	if g.chance(10) {
-		body = append(body, officeRefMember{key: "prompt", value: officeObject("id", "pmpt_1", "variables", g.junk(3))})
+	if g.chance(20) {
+		body = append(body, officeRefMember{key: "prompt", value: g.prompt()})
 	}
 	return g.finish(body)
+}
+
+// prompt 是 Responses 的提示词模板：variables 的每个值是一段文字或一个内容块。偶尔写成别的
+// 样子：旧接口里的一段文字，variables 不是对象，内容块放在 variables 之外。
+func (g *officeBodyGenerator) prompt() any {
+	switch n := g.rng.Intn(100); {
+	case n < 8:
+		return g.text()
+	case n < 14:
+		return []any{g.finish(officeObject("variables", officeObject("file", g.finish(g.responsesBlock()))))}
+	case n < 22:
+		return officeObject("id", "pmpt_1", "variables", g.junk(3))
+	}
+	variables := officeRefObject{}
+	for count := g.rng.Intn(4); count > 0; count-- {
+		var value any
+		switch g.rng.Intn(6) {
+		case 0:
+			value = g.anyString()
+		case 1:
+			value = g.junk(2)
+		case 2:
+			value = g.list(g.responsesBlock, 2)
+		default:
+			value = g.finish(g.responsesBlock())
+		}
+		variables = append(variables, officeRefMember{key: g.pick("report", "city", "file", "content", "input", "variables"), value: value})
+	}
+	prompt := officeObject("id", "pmpt_1", "version", "2", "variables", variables)
+	if g.chance(15) {
+		prompt = append(prompt, officeRefMember{key: g.pick("metadata", "input", "content"), value: g.finish(g.responsesBlock())})
+	}
+	return g.finish(prompt)
 }
 
 func (g *officeBodyGenerator) messagesBlock(level int) officeRefObject {

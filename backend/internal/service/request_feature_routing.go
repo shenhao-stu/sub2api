@@ -128,6 +128,7 @@ var (
 		[]byte("application/vnd.ms-excel."),                      // IANA：sheet / template / addin 的 macroEnabled.12 等
 		[]byte("application/vnd.ms-powerpoint."),                 // IANA：presentation / slideshow / template 的 macroEnabled.12 等
 		[]byte("application/vnd.ms-word."),                       // IANA：document / template 的 macroEnabled.12
+		[]byte("application/wps-office."),                        // WPS Office 登记在系统里的类型：doc docx xls xlsx ppt pptx wps et dps 等
 	}
 	// 必须整个相等。
 	requestFeatureOfficeMediaTypes = [][]byte{
@@ -146,14 +147,35 @@ var (
 		[]byte("application/powerpoint"),
 		[]byte("application/mspowerpoint"),
 		[]byte("application/x-mspowerpoint"),
+		// 其他流传的写法：浏览器、邮件客户端和老系统的注册表里见得到。
+		[]byte("application/x-rtf"),
+		[]byte("text/richtext"),
+		[]byte("application/excel"),
+		[]byte("application/x-excel"),
+		[]byte("application/doc"),
+		// 按内容探测类型的库对"是 Office 文档、分不出哪一种"给的类型：libmagic 的
+		// vnd.ms-office，Apache Tika 的 x-tika-msoffice、x-tika-ooxml，以及 OLE 复合文件的
+		// x-ole-storage。客户端拿探测结果填类型时会原样发过来。
+		[]byte("application/vnd.ms-office"),
+		[]byte("application/x-tika-msoffice"),
+		[]byte("application/x-tika-ooxml"),
+		[]byte("application/x-ole-storage"),
 	}
-	// 文件名与链接路径的扩展名，不分 ASCII 字母的大小写。.dot 与 .pot 同时是 Graphviz 与
-	// gettext 的扩展名，不收。
+	// 文件名与链接的扩展名，不分 ASCII 字母的大小写。
+	//
+	// 不收 .dot 与 .pot：它们是 Word 和 PowerPoint 的旧版模板，但同时是 Graphviz 和 gettext
+	// 的扩展名，在发给模型的文件里后两种多得多；真是模板的，内联数据会被内容嗅探认出来。
+	// .et 同时是埃塞俄比亚的顶级域名：链接里的主机名不当文件名看（见
+	// requestFeatureLinkPath），https://example.et 不算。
 	requestFeatureOfficeExtensions = [][]byte{
 		[]byte(".doc"), []byte(".docx"), []byte(".docm"), []byte(".dotx"), []byte(".dotm"),
 		[]byte(".xls"), []byte(".xlsx"), []byte(".xlsm"), []byte(".xlsb"), []byte(".xlt"), []byte(".xltx"), []byte(".xltm"),
+		[]byte(".xla"), []byte(".xlam"),
 		[]byte(".ppt"), []byte(".pptx"), []byte(".pptm"), []byte(".pps"), []byte(".ppsx"), []byte(".ppsm"), []byte(".potx"), []byte(".potm"),
+		[]byte(".ppam"), []byte(".sldx"), []byte(".sldm"),
 		[]byte(".odt"), []byte(".ods"), []byte(".odp"), []byte(".ott"), []byte(".ots"), []byte(".otp"),
+		[]byte(".fodt"), []byte(".fods"), []byte(".fodp"), // 单个 XML 文件的 OpenDocument
+		[]byte(".wps"), []byte(".et"), []byte(".dps"), // WPS Office 的文字、表格、演示
 		[]byte(".rtf"),
 	}
 	requestFeatureDataURLScheme = []byte("data:")
@@ -191,6 +213,8 @@ const (
 	requestFeatureMaxNameBytes      = 4096
 	// 扫描器认识的键里最长的是 generate_content_request，24 个字节。
 	requestFeatureMaxKnownKeyBytes = 32
+	// 链接查询串里参数的值可以又是一个链接，最多往里看这么多层。
+	requestFeatureMaxLinkDepth = 3
 	// 内容嗅探对每个字符串只读开头这么多字节的原文：开头的空白、data URL 的头和 Base64 都算
 	// 在里面。Base64 最多解出 requestFeatureMaxPayloadBytes 字节，够放 ZIP 的第一个本地文件头
 	// （30 字节）、条目的名字和 mimetype 条目的内容。
@@ -213,7 +237,8 @@ type requestFeatureNode int
 
 const (
 	// 请求体本身，或包着它的一层（request、generateContentRequest、requests[]）。
-	// 只进入承载对话内容的字段：contents、messages、input、content、systemInstruction。
+	// 只进入承载对话内容的字段：contents、messages、input、content、systemInstruction，
+	// 以及 Responses 的 prompt。
 	requestFeatureNodeRoot requestFeatureNode = iota
 	// 一条消息、一个 Responses 条目或一个内容块。它们之间通过 parts、content、output 嵌套。
 	requestFeatureNodePart
@@ -221,12 +246,16 @@ const (
 	requestFeatureNodeAttachment
 	// Gemini 的 functionResponse：response 是工具返回的任意 JSON，只有 parts 里才是附件。
 	requestFeatureNodeFunctionResponse
+	// Responses 的 prompt：引用一个存好的提示词模板，只有 variables 里才有内容。
+	requestFeatureNodePrompt
+	// prompt.variables：变量名是调用方起的，每个值是一段文字或一个内容块（input_file 等）。
+	requestFeatureNodePromptVariables
 )
 
 // requestFeatureObjectState 记录一个对象里要等看完所有键才能下结论的线索。
 type requestFeatureObjectState struct {
 	attachment bool // 内容块自己就是或带着一个附件
-	named      bool // name 的值带 Office 扩展名
+	named      bool // name 或 title 的值带 Office 扩展名
 	dataURL    bool // data / file_data 是 Office 类型的 data URL
 	plainText  bool // 附件对象的 type 是 text，data 是正文
 }
@@ -236,29 +265,52 @@ type requestFeatureScanner struct {
 }
 
 // requestBodyCarriesOfficeDocument 报告请求体是否带了 Office 文档（OOXML、旧版二进制、
-// OpenDocument、RTF）。满足下面任何一条就算。
+// OpenDocument、RTF、WPS）。满足下面任何一条就算。
 //
-// 一、附件位置上写着 Office 的类型或文件名。算作附件位置的有：
+// 一、附件位置上写着 Office 的类型、文件名或链接。算作附件位置的有：
 //
 //   - Gemini：parts[] 里的 inlineData / inline_data、fileData / file_data（mimeType、
-//     fileUri 的扩展名、displayName），以及 functionResponse.parts 里的同类对象；
-//   - Chat Completions：content[] 里的 file、input_file 对象（file_data、filename）和
-//     image_url（data URL 或链接）；
+//     fileUri、displayName），以及 functionResponse.parts 里的同类对象；
+//   - Chat Completions：content[] 里的 file、input_file 对象（file_data、filename、
+//     format）和 image_url（data URL 或链接）；
 //   - Responses：content[] 与 function_call_output.output[] 里 input_file 的 filename、
-//     file_data、file_url，以及 input_image 的 image_url；
-//   - Messages：document / image 块的 source（media_type、data、url），包括嵌在
-//     tool_result.content 与 source.content 里的块。
+//     file_data、file_url，以及 input_image 的 image_url；prompt.variables 里值是内容块的
+//     变量按同样的规则看；
+//   - Messages：document / image 块的 source（media_type、data、url）和 document 块的
+//     title，包括嵌在 tool_result.content 与 source.content 里的块。
 //
-// 判据是 MIME 字段或 data URL 的类型在上面的表里，或文件名、链接路径的扩展名在表里。
 // 键名不分 ASCII 字母的大小写（见 requestFeatureNode），上面写的是各协议文档里的写法。
+// 判据有三种：
+//
+//   - 类型：MIME 字段或 data URL 的类型在上面的表里；
+//   - 文件名：扩展名在表里，取扩展名之前去掉两头的空白和引号、结尾的点（见
+//     requestFeatureOfficeFileName）。内容块上的 name、title 只在这个块是附件时才当文件名；
+//   - 链接：路径的最后一段，或查询串里某个参数的值，是这样的文件名（见
+//     requestFeatureOfficeLink）。/thumbnail?src=a.docx 这样只是提到文档的链接也算；
+//     主机名不是文件名，https://example.et 不算。
+//
+// 几样对不上时，有一样是 Office 的就算：类型写的是 PDF、名字是 a.docx 的附件算。
 //
 // 二、任何位置的字符串值，开头是 Office 文档的 Base64（见 requestFeatureSniffPayload）。
 // 这一条不看结构：不认识的键、写错的键、嵌套超过深度上限的内容、工具的参数和结果里的
 // 字符串都看，键本身不看。它管的是类型写成 application/octet-stream、application/zip、
-// 写错或没写的附件，以及放在扫描器不认识的位置上的附件。
+// 写错或没写的附件，以及放在扫描器不认识的位置上的附件。正文恰好以这样一段 Base64 开头
+// 的也算，和附件分不开。
 //
-// 认不出来的：只给了 file_id 的附件，看不出类型；数据不在字符串开头的，比如套在一段 JSON
-// 文本里的附件、正文中间贴的 Base64；不是 Base64 的，比如直接贴进正文的 RTF 源码。
+// 不算的：正文、工具声明、工具调用的参数与结果里提到的类型、文件名和链接，哪怕写法和附件
+// 一模一样；不在附件位置上的 format、title、prompt。
+//
+// 认不出来的：
+//
+//   - 只给了 file_id 的附件，没有名字也没有类型；
+//   - 数据不在字符串开头的：套在一段 JSON 文本里的附件、正文中间贴的 Base64；
+//   - 不是 Base64 的：直接贴进正文的 RTF 源码；
+//   - 键名里用了 ASCII 以外、encoding/json 也会折叠的字符（U+017F、U+212A）的附件：
+//     内联数据仍由第二条认出，写出来的类型和文件名认不出；
+//   - .dot、.pot 模板只有文件名或链接、没有内联数据时；
+//   - 超过长度上限的部分：文件名与链接只读前 requestFeatureMaxNameBytes 字节，链接里参数
+//     值套链接只看 requestFeatureMaxLinkDepth 层，嵌套只走 requestFeatureMaxDepth 层
+//     （更深的内容只做第二条）。
 func requestBodyCarriesOfficeDocument(body []byte) bool {
 	// 有的客户端在请求体最前面放一个 UTF-8 的 BOM。
 	body = bytes.TrimPrefix(body, requestFeatureUTF8BOM)
@@ -492,12 +544,25 @@ func (s *requestFeatureScanner) member(key []byte, i, depth int, node requestFea
 			return s.list(i, depth, requestFeatureNodePart)
 		case "request", "requests", "generatecontentrequest", "generate_content_request":
 			return s.list(i, depth, requestFeatureNodeRoot)
+		case "prompt":
+			// 旧的 Completions 接口里 prompt 是一段文字或一组文字，不往里走。
+			if body[i] == '{' {
+				return s.list(i, depth, requestFeatureNodePrompt)
+			}
 		}
 
 	case requestFeatureNodeFunctionResponse:
 		if string(key) == "parts" {
 			return s.list(i, depth, requestFeatureNodePart)
 		}
+
+	case requestFeatureNodePrompt:
+		if string(key) == "variables" && body[i] == '{' {
+			return s.list(i, depth, requestFeatureNodePromptVariables)
+		}
+
+	case requestFeatureNodePromptVariables:
+		return s.list(i, depth, requestFeatureNodePart)
 
 	case requestFeatureNodePart:
 		switch string(key) {
@@ -579,8 +644,9 @@ func requestFeatureStringMember(key, raw []byte, node requestFeatureNode, state 
 			return requestFeatureOfficeMediaTypeValue(raw)
 		case "filename", "file_name", "displayname", "display_name":
 			return requestFeatureOfficeFileNameValue(raw)
-		case "name":
-			// 消息的 name 是说话人，工具调用的 name 是工具名；只有内容块本身是附件时才是文件名。
+		case "name", "title":
+			// 消息的 name 是说话人，工具调用的 name 是工具名，搜索结果的 title 是网页标题；只有
+			// 内容块本身是附件时才是文件名（Messages 的 document 块用 title 放文件名）。
 			if requestFeatureOfficeFileNameValue(raw) {
 				state.named = true
 			}
@@ -588,7 +654,8 @@ func requestFeatureStringMember(key, raw []byte, node requestFeatureNode, state 
 
 	case requestFeatureNodeAttachment:
 		switch string(key) {
-		case "mimetype", "mime_type", "media_type":
+		case "mimetype", "mime_type", "media_type", "format":
+			// format：经 LiteLLM 等转发的 Chat Completions 请求把类型放在 file.format 里。
 			return requestFeatureOfficeMediaTypeValue(raw)
 		case "filename", "file_name", "displayname", "display_name", "name":
 			return requestFeatureOfficeFileNameValue(raw)
@@ -987,9 +1054,11 @@ func requestFeatureOfficeFileNameValue(raw []byte) bool {
 	return complete && requestFeatureOfficeFileName(name)
 }
 
-// requestFeatureOfficeFileName 判断一个已解码的文件名是否带 Office 扩展名。
+// requestFeatureOfficeFileName 判断一个已解码的文件名是否带 Office 扩展名。扩展名是最后一个
+// 点之后的部分，取之前先去掉两头的空白和引号、结尾的点："a.docx." 和 " 'a.docx' " 都是
+// a.docx（Windows 存盘时会丢掉结尾的点和空格，引号常是从 Content-Disposition 里带出来的）。
 func requestFeatureOfficeFileName(name []byte) bool {
-	name = bytes.TrimSpace(name)
+	name = requestFeatureTrimFileName(name)
 	dot := bytes.LastIndexByte(name, '.')
 	if dot < 0 {
 		return false
@@ -1002,27 +1071,182 @@ func requestFeatureOfficeFileName(name []byte) bool {
 	return false
 }
 
+func requestFeatureTrimFileName(name []byte) []byte {
+	for {
+		trimmed := bytes.TrimRight(bytes.TrimLeft(bytes.TrimSpace(name), `"'`), `"'.`)
+		if len(trimmed) == len(name) {
+			return trimmed
+		}
+		name = trimmed
+	}
+}
+
 // requestFeatureOfficeURL 判断一个附件链接是否指向 Office 文档：它是 Office 类型的
-// data URL，或路径的扩展名在表里。路径最后一段没有扩展名时（如 /download?file=a.docx）
-// 改看查询串的结尾。
+// data URL，或者按 requestFeatureOfficeLink 看带着 Office 的文件名。
 func requestFeatureOfficeURL(raw []byte) bool {
 	value, complete := requestFeatureDecodeString(raw, requestFeatureMaxNameBytes)
 	if _, isDataURL := requestFeatureDataURLMediaType(value); isDataURL {
 		return requestFeatureOfficeDataURLPrefix(value)
 	}
+	return requestFeatureOfficeLink(value, complete, 0)
+}
+
+// requestFeatureOfficeLink 判断一个链接里有没有 Office 的文件名。# 之后的片段不看，其余
+// 分两处找：
+//
+//   - 路径的最后一段（见 requestFeatureOfficeLinkName）。主机名不是路径：
+//     https://example.et 没有路径，也就没有文件名；
+//   - 查询串里每个参数的值（见 requestFeatureOfficeLinkParameter）。参数以 & 或 ; 分隔，只看
+//     等号后面的值，不看参数名。/download?file=a.docx、
+//     /fetch?url=https%3A%2F%2Fh%2Fa.docx%3Fsig%3D1 和预签名链接里的
+//     response-content-disposition=attachment%3B%20filename%3D%22a.docx%22 都算。
+//
+// 查询串里提到文件名、路径却是别的东西的链接也算，比如 /thumbnail?src=a.docx 是一张图、
+// /export.pdf?source=a.docx 是一份 PDF：从链接上分不出它返回的是文档本身还是文档的衍生物，
+// 按"拿不准时算有"处理。
+//
+// complete 为 false 表示 value 只是链接的开头（超过了解码上限）：还没写完的那一段不看，
+// 它后面可能还有别的扩展名。depth 是这个链接套在几层查询串里。
+func requestFeatureOfficeLink(value []byte, complete bool, depth int) bool {
 	if fragment := bytes.IndexByte(value, '#'); fragment >= 0 {
 		value, complete = value[:fragment], true
 	}
-	path, query := value, -1
-	if query = bytes.IndexByte(value, '?'); query >= 0 {
-		path = value[:query]
-	} else if !complete {
-		// 路径还没结束就超过了解码上限。
+	question := bytes.IndexByte(value, '?')
+	if question < 0 {
+		return complete && requestFeatureOfficeLinkName(value)
+	}
+	if requestFeatureOfficeLinkName(value[:question]) {
+		return true
+	}
+	if depth >= requestFeatureMaxLinkDepth {
 		return false
 	}
+	for query := value[question+1:]; ; {
+		parameter := query
+		end := bytes.IndexAny(query, "&;")
+		if end >= 0 {
+			parameter = query[:end]
+		} else if !complete {
+			return false
+		}
+		if equals := bytes.IndexByte(parameter, '='); equals >= 0 {
+			parameter = parameter[equals+1:]
+		}
+		if requestFeatureOfficeLinkParameter(parameter, depth) {
+			return true
+		}
+		if end < 0 {
+			return false
+		}
+		query = query[end+1:]
+	}
+}
+
+// requestFeatureLinkPath 返回链接里主机名之后的部分。链接以 scheme://authority 或
+// //authority 开头时（前面可以有空白），authority 是主机名连同用户名和端口，到下一个斜杠
+// 为止，它不是路径，更不是文件名：返回从那个斜杠开始的部分，没有就是空的。其余的写法
+// （a.docx、dir/a.docx、/x/a.docx、mailto:a）没有 authority，原样返回。
+func requestFeatureLinkPath(link []byte) (path []byte, authority bool) {
+	rest := bytes.TrimLeft(link, " \t\r\n")
+	scheme := 0
+	for scheme < len(rest) {
+		c := rest[scheme]
+		letter := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+		if !letter && (scheme == 0 || !(c >= '0' && c <= '9' || c == '+' || c == '-' || c == '.')) {
+			break
+		}
+		scheme++
+	}
+	if scheme > 0 && scheme < len(rest) && rest[scheme] == ':' {
+		rest = rest[scheme+1:]
+	} else if scheme > 0 {
+		return link, false
+	}
+	if len(rest) < 2 || rest[0] != '/' || rest[1] != '/' {
+		return link, false
+	}
+	rest = rest[2:]
+	slash := bytes.IndexByte(rest, '/')
+	if slash < 0 {
+		return nil, true
+	}
+	return rest[slash:], true
+}
+
+// requestFeatureOfficeLinkName 判断链接路径的最后一段是否是 Office 的文件名。link 是链接里
+// ? 和 # 之前的部分。主机名不算（见 requestFeatureLinkPath），结尾的斜杠不算一段
+// （/files/a.docx/），段里分号之后是参数（a.docx;jsessionid=1），百分号编码先解开
+// （a%2Edocx、%E6%8A%A5%E5%91%8A.docx%20）。
+func requestFeatureOfficeLinkName(link []byte) bool {
+	path, _ := requestFeatureLinkPath(link)
+	path = bytes.TrimRight(path, "/")
 	segment := path[bytes.LastIndexByte(path, '/')+1:]
-	if bytes.IndexByte(segment, '.') >= 0 {
+	if semicolon := bytes.IndexByte(segment, ';'); semicolon >= 0 {
+		segment = segment[:semicolon]
+	}
+	if bytes.IndexByte(segment, '%') < 0 {
 		return requestFeatureOfficeFileName(segment)
 	}
-	return query >= 0 && complete && requestFeatureOfficeFileName(value)
+	var buffer [requestFeatureMaxNameBytes]byte
+	return requestFeatureOfficeFileName(requestFeatureAppendPercentDecoded(buffer[:0], segment, false))
+}
+
+// requestFeatureOfficeLinkParameter 判断查询串里一个参数的值是否带着 Office 的文件名。值先做
+// 百分号解码（+ 算空格），然后：
+//
+//   - 当文件名看：问号之前的部分整个是一个名字，file=a.docx、
+//     rscd=attachment; filename="a.docx" 都是。值以 scheme:// 或 // 开头时它是一个链接，
+//     不当文件名看，否则 url=https://example.et 会被主机名带进来；
+//   - 当另一个链接照 requestFeatureOfficeLink 看：它的路径，和它自己的查询串。最多往里
+//     requestFeatureMaxLinkDepth 层。
+//
+// depth 是这个查询串所在的链接套了几层。
+func requestFeatureOfficeLinkParameter(value []byte, depth int) bool {
+	if bytes.IndexAny(value, "%+") >= 0 {
+		var buffer [requestFeatureMaxNameBytes]byte
+		value = requestFeatureAppendPercentDecoded(buffer[:0], value, true)
+	}
+	if _, authority := requestFeatureLinkPath(value); !authority {
+		name := value
+		if question := bytes.IndexByte(name, '?'); question >= 0 {
+			name = name[:question]
+		}
+		if requestFeatureOfficeFileName(name) {
+			return true
+		}
+	}
+	return requestFeatureOfficeLink(value, true, depth+1)
+}
+
+// requestFeatureAppendPercentDecoded 把 text 做百分号解码后追加到 dst：%XX 换成对应的字节，
+// 写得不对的 % 原样留着；plus 为 true 时 + 换成空格（查询串里的写法）。结果不会比 text 长。
+func requestFeatureAppendPercentDecoded(dst, text []byte, plus bool) []byte {
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		if c == '%' && i+2 < len(text) {
+			high, low := requestFeatureHexDigit(text[i+1]), requestFeatureHexDigit(text[i+2])
+			if high >= 0 && low >= 0 {
+				dst = append(dst, byte(high<<4|low))
+				i += 2
+				continue
+			}
+		}
+		if c == '+' && plus {
+			c = ' '
+		}
+		dst = append(dst, c)
+	}
+	return dst
+}
+
+func requestFeatureHexDigit(c byte) int {
+	switch {
+	case c >= '0' && c <= '9':
+		return int(c - '0')
+	case c >= 'a' && c <= 'f':
+		return int(c-'a') + 10
+	case c >= 'A' && c <= 'F':
+		return int(c-'A') + 10
+	}
+	return -1
 }
