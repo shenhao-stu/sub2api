@@ -4,11 +4,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"strconv"
 	"strings"
 
 	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
 )
 
 // responsesCallIDMaxLength 是 OpenAI Responses 接口对 call_id 的长度上限。
@@ -22,6 +20,11 @@ func openAIResponsesEnforcesCallIDLimit(upstreamModel string) bool {
 
 // limitResponsesInputCallIDs 把 Responses input 里超过上限的 call_id 换成由原值决定的短编号。
 // 调用与它的结果得到同一个编号，同一段历史每轮得到同样的结果；没有超限编号时原样返回 input。
+//
+// The input is read once and rebuilt once. Every over-long value is located by
+// its offset while iterating, then the output is assembled from the untouched
+// stretches between them, so the cost is linear in the input no matter how many
+// ids are replaced. Rewriting the input per id made it quadratic.
 func limitResponsesInputCallIDs(input json.RawMessage) json.RawMessage {
 	if len(input) == 0 {
 		return input
@@ -30,31 +33,42 @@ func limitResponsesInputCallIDs(input json.RawMessage) json.RawMessage {
 	if !parsed.IsArray() {
 		return input
 	}
+	// start and end delimit the raw JSON string, quotes included, within input.
 	type replacement struct {
-		index int
-		id    string
+		start, end int
+		id         string
 	}
 	var replacements []replacement
-	index := 0
+	last := 0
 	parsed.ForEach(func(_, item gjson.Result) bool {
-		if id := item.Get("call_id"); id.Type == gjson.String && len(id.String()) > responsesCallIDMaxLength {
-			replacements = append(replacements, replacement{index: index, id: limitedResponsesCallID(id.String())})
+		id := item.Get("call_id")
+		if id.Type != gjson.String || len(id.String()) <= responsesCallIDMaxLength {
+			return true
 		}
-		index++
+		start, end := id.Index, id.Index+len(id.Raw)
+		// Offsets only ever move forward through a well-formed array. Anything
+		// else means they cannot be trusted, and the input is left as it is.
+		if start < last || end > len(input) || string(input[start:end]) != id.Raw {
+			replacements = nil
+			return false
+		}
+		replacements = append(replacements, replacement{start: start, end: end, id: limitedResponsesCallID(id.String())})
+		last = end
 		return true
 	})
 	if len(replacements) == 0 {
 		return input
 	}
-	out := []byte(input)
+	out := make([]byte, 0, len(input))
+	last = 0
 	for _, r := range replacements {
-		updated, err := sjson.SetBytes(out, strconv.Itoa(r.index)+".call_id", r.id)
-		if err != nil {
-			return input
-		}
-		out = updated
+		out = append(out, input[last:r.start]...)
+		out = append(out, '"')
+		out = append(out, r.id...)
+		out = append(out, '"')
+		last = r.end
 	}
-	return out
+	return append(out, input[last:]...)
 }
 
 func limitedResponsesCallID(id string) string {
