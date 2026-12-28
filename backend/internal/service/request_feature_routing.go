@@ -97,9 +97,15 @@ func requestFeaturesSupportedBy(ctx context.Context, account *Account) bool {
 // DetectRequestFeatures 从请求体识别选号需要知道的特征。对 Gemini 原生、Chat Completions、
 // Responses、Messages 四种请求体通用。
 //
-// 识别按协议结构进行：只看真正承载附件的位置（见 requestBodyCarriesOfficeDocument），
-// 正文、工具声明、工具调用的参数与结果里出现同样的字样不算。请求体顺着读一遍，不整体
-// 反序列化，附件数据不复制，分配量与请求体大小无关。
+// 识别有两条线（见 requestBodyCarriesOfficeDocument）。写出来的类型、文件名和链接按协议
+// 结构看：只看真正承载附件的位置，正文、工具声明、工具调用的参数与结果里出现同样的字样
+// 不算。数据本身按内容看：任何位置的字符串值，开头是 Office 文档的 Base64 就算，不管它
+// 放在哪个键下面、旁边写的是什么类型。请求体顺着读一遍，不整体反序列化，附件数据不
+// 复制，分配量与请求体大小无关。
+//
+// 两条线的取舍不一样，是因为认错的代价不一样：多认了，这个请求只是不去兜底上游；漏认了，
+// 文档会被交给读不了它的上游。所以拿不准时算有；但只是提到文件名或类型的文字不算，否则
+// 谈论文档的对话都去不了兜底上游。
 //
 // 识别不校验请求体，也不会让请求失败：请求体不是 JSON 对象时不报任何特征；读到不成 JSON
 // 的地方就停，只报在那之前已经认出的附件。两种情况下请求都照常按没有该特征处理，是否
@@ -153,6 +159,27 @@ var (
 	requestFeatureDataURLScheme = []byte("data:")
 )
 
+// 内容嗅探认的文件开头（见 requestFeatureOfficePayload）。
+var (
+	// OLE 复合文件：doc xls ppt，加密过的 OOXML 也装在里面。msg、msi 等用的是同一种容器，
+	// 从开头分不出来，一并算。
+	requestFeatureOLEMagic = []byte{0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1}
+	requestFeatureRTFMagic = []byte(`{\rtf`)
+	// ZIP 的本地文件头。OOXML 与 OpenDocument 都是 ZIP，jar、apk、epub 和普通压缩包也是，
+	// 要看第一个条目才分得开。
+	requestFeatureZipMagic = []byte("PK\x03\x04")
+	// OOXML（OPC 包）第一个条目的名字：整个等于第一项，或以后面某一项开头。不分 ASCII 字母的
+	// 大小写，表里的值一律小写。
+	requestFeatureOPCContentTypes = []byte("[content_types].xml")
+	requestFeatureOPCDirectories  = [][]byte{
+		[]byte("_rels/"), []byte("docprops/"), []byte("word/"), []byte("xl/"), []byte("ppt/"), []byte("customxml/"),
+	}
+	// OpenDocument 的第一个条目叫 mimetype，不压缩，内容就是文档的类型。epub 也有这个条目，
+	// 内容是 application/epub+zip。
+	requestFeatureODFMimetypeEntry   = []byte("mimetype")
+	requestFeatureODFMediaTypeFamily = []byte("application/vnd.oasis.opendocument")
+)
+
 const (
 	// 嵌套超过这个深度的内容不再往里看。
 	requestFeatureMaxDepth = 32
@@ -161,6 +188,17 @@ const (
 	requestFeatureMaxKeyBytes       = 256
 	requestFeatureMaxMediaTypeBytes = 1024
 	requestFeatureMaxNameBytes      = 4096
+	// 内容嗅探对每个字符串只读开头这么多字节的原文：开头的空白、data URL 的头和 Base64 都算
+	// 在里面。Base64 最多解出 requestFeatureMaxPayloadBytes 字节，够放 ZIP 的第一个本地文件头
+	// （30 字节）、条目的名字和 mimetype 条目的内容。
+	requestFeatureMaxPayloadHeadBytes = 2048
+	requestFeatureMaxPayloadBytes     = 512
+	// 长的字符串先只看开头这么多字节，见 requestFeatureOfficePayloadStart。
+	requestFeaturePayloadProbeBytes = 64
+	// 最短的开头是 RTF 的 5 个字节，写成 Base64 要 7 个字符。
+	requestFeatureMinPayloadChars = 7
+	// ZIP 本地文件头里条目名之前的部分。
+	requestFeatureZipHeaderBytes = 30
 )
 
 // requestFeatureNode 是扫描时所在对象的种类，决定其中哪些键有意义。没列出的键一律跳过。
@@ -190,8 +228,10 @@ type requestFeatureScanner struct {
 	body []byte
 }
 
-// requestBodyCarriesOfficeDocument 报告请求体是否在附件位置带了 Office 文档
-// （OOXML、旧版二进制、OpenDocument、RTF）。算作附件位置的有：
+// requestBodyCarriesOfficeDocument 报告请求体是否带了 Office 文档（OOXML、旧版二进制、
+// OpenDocument、RTF）。满足下面任何一条就算。
+//
+// 一、附件位置上写着 Office 的类型或文件名。算作附件位置的有：
 //
 //   - Gemini：parts[] 里的 inlineData / inline_data、fileData / file_data（mimeType、
 //     fileUri 的扩展名、displayName），以及 functionResponse.parts 里的同类对象；
@@ -203,7 +243,14 @@ type requestFeatureScanner struct {
 //     tool_result.content 与 source.content 里的块。
 //
 // 判据是 MIME 字段或 data URL 的类型在上面的表里，或文件名、链接路径的扩展名在表里。
-// 只给了 file_id 的附件看不出类型，不算。
+//
+// 二、任何位置的字符串值，开头是 Office 文档的 Base64（见 requestFeatureSniffPayload）。
+// 这一条不看结构：不认识的键、写错的键、嵌套超过深度上限的内容、工具的参数和结果里的
+// 字符串都看，键本身不看。它管的是类型写成 application/octet-stream、application/zip、
+// 写错或没写的附件，以及放在扫描器不认识的位置上的附件。
+//
+// 认不出来的：只给了 file_id 的附件，看不出类型；数据不在字符串开头的，比如套在一段 JSON
+// 文本里的附件、正文中间贴的 Base64；不是 Base64 的，比如直接贴进正文的 RTF 源码。
 func requestBodyCarriesOfficeDocument(body []byte) bool {
 	s := requestFeatureScanner{body: body}
 	i := s.skipSpace(0)
@@ -260,19 +307,21 @@ func (s *requestFeatureScanner) stringEnd(open int) int {
 }
 
 // skipValue 跳过从 i 开始的一个 JSON 值，返回它之后的位置；值不完整时返回 -1。
-// 对象与数组只数括号，不看内容，所以不受嵌套深度影响。
-func (s *requestFeatureScanner) skipValue(i int) int {
+// 对象与数组只数括号，不按协议结构看，所以不受嵌套深度影响。跳过的内容里，每个字符串值
+// 照样做内容嗅探（见 requestFeatureOfficePayload），认出 Office 文档时 found 为 true：
+// 没列出的键、写错的键、attachments 数组、video_url、MCP 资源的 blob 都落在这里。
+func (s *requestFeatureScanner) skipValue(i int) (next int, found bool) {
 	body := s.body
 	if i >= len(body) {
-		return -1
+		return -1, false
 	}
 	switch body[i] {
 	case '"':
 		end := s.stringEnd(i)
 		if end < 0 {
-			return -1
+			return -1, false
 		}
-		return end + 1
+		return end + 1, requestFeatureOfficePayloadValue(body[i+1 : end])
 	case '{', '[':
 		depth := 0
 		for ; i < len(body); i++ {
@@ -280,7 +329,14 @@ func (s *requestFeatureScanner) skipValue(i int) int {
 			case '"':
 				end := s.stringEnd(i)
 				if end < 0 {
-					return -1
+					return -1, false
+				}
+				// 这里不知道自己在对象里还是数组里。后面跟着冒号的是键，不嗅探；后面什么都没有
+				// 时请求体是断的，分不出来，也不嗅探，免得截断的请求体比完整的多认出东西。
+				if raw := body[i+1 : end]; requestFeatureMayBePayload(raw) {
+					if after := s.skipSpace(end + 1); after < len(body) && body[after] != ':' && requestFeatureOfficePayloadStart(raw) {
+						return end + 1, true
+					}
 				}
 				i = end
 			case '{', '[':
@@ -288,34 +344,21 @@ func (s *requestFeatureScanner) skipValue(i int) int {
 			case '}', ']':
 				depth--
 				if depth == 0 {
-					return i + 1
+					return i + 1, false
 				}
 			}
 		}
-		return -1
+		return -1, false
 	default:
 		start := i
 		for i < len(body) && body[i] > ' ' && body[i] != ',' && body[i] != '}' && body[i] != ']' {
 			i++
 		}
 		if i == start {
-			return -1
+			return -1, false
 		}
-		return i
+		return i, false
 	}
-}
-
-// stringValue 返回从 i 开始的字符串值两个引号之间的原始字节和它之后的位置；
-// 值不是字符串时 ok 为 false，next 是跳过该值之后的位置。
-func (s *requestFeatureScanner) stringValue(i int) (raw []byte, next int, ok bool) {
-	if s.body[i] != '"' {
-		return nil, s.skipValue(i), false
-	}
-	end := s.stringEnd(i)
-	if end < 0 {
-		return nil, -1, false
-	}
-	return s.body[i+1 : end], end + 1, true
 }
 
 // object 扫描从 i 开始的对象，返回它之后的位置以及是否认出了 Office 文档。
@@ -376,7 +419,7 @@ func (s *requestFeatureScanner) object(i, depth int, node requestFeatureNode) (i
 func (s *requestFeatureScanner) list(i, depth int, node requestFeatureNode) (int, bool) {
 	body := s.body
 	if depth >= requestFeatureMaxDepth || (body[i] != '{' && body[i] != '[') {
-		return s.skipValue(i), false
+		return s.skipValue(i)
 	}
 	if body[i] == '{' {
 		return s.object(i, depth+1, node)
@@ -389,14 +432,15 @@ func (s *requestFeatureScanner) list(i, depth int, node requestFeatureNode) (int
 		if i >= len(body) {
 			return -1, false
 		}
-		next := 0
+		var next int
+		var found bool
 		if body[i] == '{' {
-			var found bool
-			if next, found = s.object(i, depth+1, node); found {
-				return next, true
-			}
+			next, found = s.object(i, depth+1, node)
 		} else {
-			next = s.skipValue(i)
+			next, found = s.skipValue(i)
+		}
+		if found {
+			return next, true
 		}
 		if next < 0 {
 			return -1, false
@@ -417,7 +461,18 @@ func (s *requestFeatureScanner) list(i, depth int, node requestFeatureNode) (int
 }
 
 // member 处理对象的一个键值：i 是值的开头，返回值之后的位置以及是否认出了 Office 文档。
+// 值是字符串时先做内容嗅探，再按所在的位置看它是不是类型、文件名或链接；值是对象或数组时
+// 按键名决定往里走还是跳过。
 func (s *requestFeatureScanner) member(key []byte, i, depth int, node requestFeatureNode, state *requestFeatureObjectState) (int, bool) {
+	body := s.body
+	if body[i] == '"' {
+		end := s.stringEnd(i)
+		if end < 0 {
+			return -1, false
+		}
+		raw := body[i+1 : end]
+		return end + 1, requestFeatureOfficePayloadValue(raw) || requestFeatureStringMember(key, raw, node, state)
+	}
 	switch node {
 	case requestFeatureNodeRoot:
 		switch string(key) {
@@ -437,88 +492,86 @@ func (s *requestFeatureScanner) member(key []byte, i, depth int, node requestFea
 		case "parts", "content", "output":
 			return s.list(i, depth, requestFeatureNodePart)
 		case "functionResponse", "function_response":
-			if s.body[i] == '{' {
+			if body[i] == '{' {
 				return s.list(i, depth, requestFeatureNodeFunctionResponse)
 			}
 		case "inlineData", "inline_data", "fileData", "file", "input_file", "source":
-			if s.body[i] == '{' {
+			if body[i] == '{' {
 				state.attachment = true
 				return s.list(i, depth, requestFeatureNodeAttachment)
 			}
-		case "file_data":
-			// Gemini 的 file_data 是对象，Responses 的 file_data 是 data URL 或裸 Base64。
+		case "file_data", "image_url", "file_url":
+			// Gemini 的 file_data 是对象；Responses 的 file_data、image_url、file_url 是字符串，
+			// 在 requestFeatureStringMember 里看。
 			state.attachment = true
-			if s.body[i] == '{' {
+			if body[i] == '{' {
 				return s.list(i, depth, requestFeatureNodeAttachment)
 			}
-			raw, next, ok := s.stringValue(i)
-			return next, ok && requestFeatureOfficeDataURL(raw)
+		case "file_id":
+			state.attachment = true
+		}
+
+	case requestFeatureNodeAttachment:
+		if string(key) == "content" {
+			// Messages 的 source.type 为 content 时，这里是一组内容块。
+			return s.list(i, depth, requestFeatureNodePart)
+		}
+	}
+	return s.skipValue(i)
+}
+
+// requestFeatureStringMember 处理值是字符串的键值：raw 是两个引号之间的原始字节。返回是否
+// 认出了 Office 文档；要等对象看完才能下结论的线索记在 state 里。
+func requestFeatureStringMember(key, raw []byte, node requestFeatureNode, state *requestFeatureObjectState) bool {
+	switch node {
+	case requestFeatureNodePart:
+		switch string(key) {
+		case "file_data":
+			// Responses 的 file_data 是 data URL 或裸 Base64。
+			state.attachment = true
+			return requestFeatureOfficeDataURL(raw)
 		case "image_url", "file_url":
 			state.attachment = true
-			if s.body[i] == '{' {
-				return s.list(i, depth, requestFeatureNodeAttachment)
-			}
-			raw, next, ok := s.stringValue(i)
-			return next, ok && requestFeatureOfficeURL(raw)
+			return requestFeatureOfficeURL(raw)
 		case "file_id":
 			state.attachment = true
 		case "type":
-			raw, next, ok := s.stringValue(i)
-			if ok {
-				value, _ := requestFeatureDecodeString(raw, requestFeatureMaxKeyBytes)
-				switch string(value) {
-				case "file", "input_file", "document":
-					state.attachment = true
-				}
+			value, _ := requestFeatureDecodeString(raw, requestFeatureMaxKeyBytes)
+			switch string(value) {
+			case "file", "input_file", "document":
+				state.attachment = true
 			}
-			return next, false
 		case "mimeType", "mime_type", "media_type":
-			raw, next, ok := s.stringValue(i)
-			return next, ok && requestFeatureOfficeMediaTypeValue(raw)
+			return requestFeatureOfficeMediaTypeValue(raw)
 		case "filename", "file_name", "displayName", "display_name":
-			raw, next, ok := s.stringValue(i)
-			return next, ok && requestFeatureOfficeFileNameValue(raw)
+			return requestFeatureOfficeFileNameValue(raw)
 		case "name":
 			// 消息的 name 是说话人，工具调用的 name 是工具名；只有内容块本身是附件时才是文件名。
-			raw, next, ok := s.stringValue(i)
-			if ok && requestFeatureOfficeFileNameValue(raw) {
+			if requestFeatureOfficeFileNameValue(raw) {
 				state.named = true
 			}
-			return next, false
 		}
 
 	case requestFeatureNodeAttachment:
 		switch string(key) {
 		case "mimeType", "mime_type", "media_type":
-			raw, next, ok := s.stringValue(i)
-			return next, ok && requestFeatureOfficeMediaTypeValue(raw)
+			return requestFeatureOfficeMediaTypeValue(raw)
 		case "filename", "file_name", "displayName", "display_name", "name":
-			raw, next, ok := s.stringValue(i)
-			return next, ok && requestFeatureOfficeFileNameValue(raw)
+			return requestFeatureOfficeFileNameValue(raw)
 		case "url", "file_url", "fileUri", "file_uri":
-			raw, next, ok := s.stringValue(i)
-			return next, ok && requestFeatureOfficeURL(raw)
+			return requestFeatureOfficeURL(raw)
 		case "data", "file_data":
 			// Messages 的纯文本文档（source.type 为 text）把正文放在 data 里，要等看到 type 再定。
-			raw, next, ok := s.stringValue(i)
-			if ok && requestFeatureOfficeDataURL(raw) {
+			if requestFeatureOfficeDataURL(raw) {
 				state.dataURL = true
 			}
-			return next, false
 		case "type":
-			raw, next, ok := s.stringValue(i)
-			if ok {
-				if value, _ := requestFeatureDecodeString(raw, requestFeatureMaxKeyBytes); string(value) == "text" {
-					state.plainText = true
-				}
+			if value, _ := requestFeatureDecodeString(raw, requestFeatureMaxKeyBytes); string(value) == "text" {
+				state.plainText = true
 			}
-			return next, false
-		case "content":
-			// Messages 的 source.type 为 content 时，这里是一组内容块。
-			return s.list(i, depth, requestFeatureNodePart)
 		}
 	}
-	return s.skipValue(i), false
+	return false
 }
 
 // requestFeatureDecodeString 对字符串值两个引号之间的原始字节做 JSON 解码，最多取 limit
@@ -531,7 +584,14 @@ func requestFeatureDecodeString(raw []byte, limit int) (decoded []byte, complete
 	if bytes.IndexByte(raw, '\\') < 0 {
 		return raw, complete
 	}
-	decoded = make([]byte, 0, len(raw))
+	decoded, whole := requestFeatureAppendUnescaped(make([]byte, 0, len(raw)), raw)
+	return decoded, complete && whole
+}
+
+// requestFeatureAppendUnescaped 把 raw 做 JSON 解码后接到 dst 后面。解出来的不会比 raw 长，
+// dst 留够 len(raw) 的容量就不会另行分配。raw 断在一个转义中间时 whole 为 false。
+func requestFeatureAppendUnescaped(dst, raw []byte) (decoded []byte, whole bool) {
+	decoded = dst
 	for i := 0; i < len(raw); i++ {
 		if raw[i] != '\\' {
 			decoded = append(decoded, raw[i])
@@ -578,7 +638,7 @@ func requestFeatureDecodeString(raw []byte, limit int) (decoded []byte, complete
 			decoded = append(decoded, raw[i])
 		}
 	}
-	return decoded, complete
+	return decoded, true
 }
 
 func requestFeatureDecodeHex4(hex []byte) (rune, int) {
@@ -677,6 +737,215 @@ func requestFeatureDataURLMediaType(value []byte) (mediaType []byte, ok bool) {
 		return nil, false
 	}
 	return value[:end], true
+}
+
+// requestFeaturePayloadFirstByte 标出内容嗅探要往下看的字符串的第一个字节：认的三种文件开头
+// 写成 Base64 分别以 0、e、U 起头，前面只可能有空白或 data URL 的头，第一个字节也可能是
+// 转义。其余的字符串不解码就排除了。
+var requestFeaturePayloadFirstByte = [256]bool{
+	'0': true, 'e': true, 'U': true, 'd': true, 'D': true, '\\': true, ' ': true, '\t': true, '\r': true, '\n': true,
+}
+
+func requestFeatureMayBePayload(raw []byte) bool {
+	return len(raw) >= requestFeatureMinPayloadChars && requestFeaturePayloadFirstByte[raw[0]]
+}
+
+// requestFeatureOfficePayloadValue 对一个字符串值（两个引号之间的原始字节）做内容嗅探，
+// 报告它的开头是不是 Office 文档的 Base64（规则见 requestFeatureSniffPayload）。
+func requestFeatureOfficePayloadValue(raw []byte) bool {
+	return requestFeatureMayBePayload(raw) && requestFeatureOfficePayloadStart(raw)
+}
+
+// requestFeatureOfficePayloadStart 是 requestFeatureOfficePayloadValue 里要往下看的那一半。
+// 只读开头 requestFeatureMaxPayloadHeadBytes 字节的原文，解码用栈上的缓冲区，不分配。
+//
+// 长的字符串先只看开头 requestFeaturePayloadProbeBytes 字节：正文、图片这些到这里就有结论
+// 了，不必把整段开头解出来。这一步只是省事，结论和直接看整段开头一样。
+func requestFeatureOfficePayloadStart(raw []byte) bool {
+	var buffer [requestFeaturePayloadProbeBytes]byte
+	if len(raw) <= len(buffer) {
+		return requestFeatureSniffEscaped(buffer[:0], raw, false) == requestFeaturePayloadOffice
+	}
+	switch requestFeatureSniffEscaped(buffer[:0], raw[:len(buffer)], true) {
+	case requestFeaturePayloadOffice:
+		return true
+	case requestFeaturePayloadOther:
+		return false
+	}
+	return requestFeatureOfficePayloadHead(raw[:min(len(raw), requestFeatureMaxPayloadHeadBytes)])
+}
+
+func requestFeatureOfficePayloadHead(head []byte) bool {
+	var buffer [requestFeatureMaxPayloadHeadBytes]byte
+	return requestFeatureSniffEscaped(buffer[:0], head, false) == requestFeaturePayloadOffice
+}
+
+// requestFeatureSniffEscaped 对还没做 JSON 解码的一段开头做内容嗅探，partial 的含义同
+// requestFeatureSniffPayload。有转义时解到 dst 里再看，dst 的容量不能小于 len(raw)；第一个
+// 转义之前的那一段不用解码，够下结论就不解了。
+func requestFeatureSniffEscaped(dst, raw []byte, partial bool) requestFeaturePayloadVerdict {
+	escape := bytes.IndexByte(raw, '\\')
+	if escape < 0 {
+		return requestFeatureSniffPayload(raw, partial)
+	}
+	if verdict := requestFeatureSniffPayload(raw[:escape], true); verdict != requestFeaturePayloadUnknown {
+		return verdict
+	}
+	decoded, _ := requestFeatureAppendUnescaped(dst, raw)
+	return requestFeatureSniffPayload(decoded, partial)
+}
+
+type requestFeaturePayloadVerdict int
+
+const (
+	requestFeaturePayloadOther   requestFeaturePayloadVerdict = iota // 不是 Office 文档
+	requestFeaturePayloadOffice                                      // 是
+	requestFeaturePayloadUnknown                                     // 给进来的这一段还不够下结论
+)
+
+// requestFeatureSniffPayload 判断一个已解码的字符串开头是不是 Office 文档的 Base64：可以先有
+// 空白，可以带 data URL 的头（头里写的类型不看，写错、没写、写成 application/zip 或
+// application/octet-stream 都一样），第一个逗号之后是数据。认三种文件开头：
+//
+//   - OLE 复合文件的 8 字节签名；
+//   - RTF 的 {\rtf；
+//   - ZIP 的本地文件头，且第一个条目是 OOXML 或 OpenDocument 的（见 requestFeatureOfficeZip）。
+//
+// 只认 Base64：正文里直接贴一段 RTF 源码不算。反过来，正文恰好以这样一段 Base64 开头也算，
+// 分不出它是附件还是在谈论附件。
+//
+// partial 表示 value 只是字符串开头的一小段，后面还有没给进来的内容：这时只在后面是什么都
+// 不影响结论时才下结论，否则返回 requestFeaturePayloadUnknown。
+func requestFeatureSniffPayload(value []byte, partial bool) requestFeaturePayloadVerdict {
+	unknown := requestFeaturePayloadOther
+	if partial {
+		unknown = requestFeaturePayloadUnknown
+	}
+	value = bytes.TrimLeft(value, " \t\r\n")
+	scheme := requestFeatureDataURLScheme
+	if len(value) < len(scheme) {
+		if requestFeatureEqualFold(value, scheme[:len(value)]) {
+			// 全是空白，或者 data: 还没写完。
+			return unknown
+		}
+	} else if requestFeatureEqualFold(value[:len(scheme)], scheme) {
+		comma := bytes.IndexByte(value, ',')
+		if comma < 0 {
+			return unknown
+		}
+		value = value[comma+1:]
+	}
+	var signature [8]byte
+	start, more := requestFeatureAppendBase64(signature[:0], value)
+	switch {
+	case bytes.Equal(start, requestFeatureOLEMagic), bytes.HasPrefix(start, requestFeatureRTFMagic):
+		return requestFeaturePayloadOffice
+	case bytes.HasPrefix(start, requestFeatureZipMagic):
+		var buffer [requestFeatureMaxPayloadBytes]byte
+		if archive, _ := requestFeatureAppendBase64(buffer[:0], value); requestFeatureOfficeZip(archive) {
+			return requestFeaturePayloadOffice
+		}
+		return unknown
+	case more && (bytes.HasPrefix(requestFeatureOLEMagic, start) || bytes.HasPrefix(requestFeatureRTFMagic, start) || bytes.HasPrefix(requestFeatureZipMagic, start)):
+		// Base64 读到 value 的结尾还没断，已有的几个字节和某个签名的开头对得上。
+		return unknown
+	}
+	return requestFeaturePayloadOther
+}
+
+// requestFeatureBase64Values 是 Base64 字符到它代表的 6 位值的对照，标准与 URL 安全两套字符集
+// 都在里面。空白记成 requestFeatureBase64Space，其余不属于 Base64 的字节（含补位的等号）
+// 记成 requestFeatureBase64Stop。
+var requestFeatureBase64Values = func() (values [256]byte) {
+	for c := range values {
+		values[c] = requestFeatureBase64Stop
+	}
+	for value, c := range []byte("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789") {
+		values[c] = byte(value)
+	}
+	values['+'], values['-'] = 62, 62
+	values['/'], values['_'] = 63, 63
+	for _, c := range []byte(" \t\r\n") {
+		values[c] = requestFeatureBase64Space
+	}
+	return values
+}()
+
+const (
+	requestFeatureBase64Space = 0xFE
+	requestFeatureBase64Stop  = 0xFF
+)
+
+// requestFeatureAppendBase64 把 text 开头的 Base64 解到 dst 后面，直到 dst 的容量用完、text
+// 读完，或碰到不属于 Base64 的字符（含补位的等号）。标准与 URL 安全两套字符集都认，空白
+// 跳过，不要求补齐；最后不足四个字符的一组能解出几个字节就解几个。more 报告是不是因为
+// text 读完才停下的：text 后面要是还有内容，还能接着解。
+func requestFeatureAppendBase64(dst, text []byte) (decoded []byte, more bool) {
+	var bits uint32
+	count := 0
+	for _, c := range text {
+		if len(dst) == cap(dst) {
+			return dst, false
+		}
+		sextet := requestFeatureBase64Values[c]
+		if sextet == requestFeatureBase64Space {
+			continue
+		}
+		if sextet == requestFeatureBase64Stop {
+			return requestFeatureAppendBase64Group(dst, bits, count), false
+		}
+		bits = bits<<6 | uint32(sextet)
+		if count++; count == 4 {
+			dst = requestFeatureAppendBase64Group(dst, bits, count)
+			bits, count = 0, 0
+		}
+	}
+	dst = requestFeatureAppendBase64Group(dst, bits, count)
+	return dst, len(dst) < cap(dst)
+}
+
+// requestFeatureAppendBase64Group 把攒下的 count 个字符（每个 6 位，在 bits 的低位）解成字节，
+// 接到 dst 后面，不超过 dst 的容量。
+func requestFeatureAppendBase64Group(dst []byte, bits uint32, count int) []byte {
+	// 2、3、4 个字符分别是 1、2、3 个字节；落单的 1 个字符凑不出一个字节。
+	bits <<= uint(6 * (4 - count))
+	for n := 0; n < count-1 && len(dst) < cap(dst); n++ {
+		dst = append(dst, byte(bits>>uint(16-8*n)))
+	}
+	return dst
+}
+
+// requestFeatureOfficeZip 判断一段 ZIP 的开头是不是 OOXML 或 OpenDocument：看第一个本地
+// 文件头里的条目名。OOXML 的第一个条目是 [Content_Types].xml，或在 _rels/、docProps/、
+// word/、xl/、ppt/、customXml/ 之下（各家写文件的库顺序不一样）；OpenDocument 的第一个
+// 条目是不压缩的 mimetype，内容以 application/vnd.oasis.opendocument 开头。普通压缩包、
+// jar、apk、epub 的第一个条目都不是这些。archive 不完整时只看已有的部分。
+func requestFeatureOfficeZip(archive []byte) bool {
+	if len(archive) < requestFeatureZipHeaderBytes {
+		return false
+	}
+	nameLength := int(archive[26]) | int(archive[27])<<8
+	extraLength := int(archive[28]) | int(archive[29])<<8
+	name := archive[requestFeatureZipHeaderBytes:]
+	whole := len(name) >= nameLength
+	if whole {
+		name = name[:nameLength]
+	}
+	if whole && requestFeatureEqualFold(name, requestFeatureOPCContentTypes) {
+		return true
+	}
+	for _, directory := range requestFeatureOPCDirectories {
+		if len(name) >= len(directory) && requestFeatureEqualFold(name[:len(directory)], directory) {
+			return true
+		}
+	}
+	if whole && bytes.Equal(name, requestFeatureODFMimetypeEntry) {
+		content := requestFeatureZipHeaderBytes + nameLength + extraLength
+		if family := requestFeatureODFMediaTypeFamily; len(archive) >= content+len(family) {
+			return bytes.Equal(archive[content:content+len(family)], family)
+		}
+	}
+	return false
 }
 
 func requestFeatureOfficeFileNameValue(raw []byte) bool {

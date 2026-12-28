@@ -661,5 +661,21 @@ func officeLargeBodyCases(size int) []officeLargeBodyCase {
 		{"large skipped array of numbers", func() string {
 			return `{"metadata":{"embedding":[` + fill("0.125,") + `0]},"contents":[{"role":"user","parts":[` + docPart + `]}]}`
 		}, true},
+		// 下面几种请求体里的每个字符串都要做内容嗅探，其中压缩包还要解开头一段看第一个条目。
+		{"many zip attachments, none a document", func() string {
+			jar := officeStdBase64(officePayloadFixtureNamed("jar").content)
+			return `{"contents":[{"role":"user","parts":[` + fill(`{"inlineData":{"mimeType":"application/zip","data":"`+jar+`"}},`) + `{"text":"解压看看"}]}]}`
+		}, false},
+		{"many zip attachments, document last", func() string {
+			jar := strings.ReplaceAll("data:application/zip;base64,"+officeStdBase64(officePayloadFixtureNamed("jar").content), "/", `\/`)
+			docx := officeStdBase64(officePayloadFixtureNamed("xlsx written by openpyxl").content)
+			return `{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[` + fill(`{"type":"resource","resource":{"blob":"`+jar+`"}},`) + `{"type":"resource","resource":{"blob":"` + docx + `"}}]}]}]}`
+		}, true},
+		{"many short strings that pass the first check", func() string {
+			return `{"messages":[{"role":"user","content":[` + fill(`{"type":"text","text":"explain the \"data\" in Use case 0\n"},`) + `{"type":"text","text":"done"}]}]}`
+		}, false},
+		{"skipped strings beyond the depth limit", func() string {
+			return `{"input":[` + strings.Repeat(`{"content":[`, 40) + fill(`{"type":"input_text","text":"e1xy is not a document, 0M8R neither"},`) + `{"type":"input_text","text":"done"}` + strings.Repeat(`]}`, 40) + `]}`
+		}, false},
 	}
 }

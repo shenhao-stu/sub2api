@@ -4,6 +4,7 @@ package service
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -22,7 +23,7 @@ import (
 // 某个请求体该得出什么结论，而是看它在任意输入上站不站得住：
 //
 //   - FuzzDetectRequestFeatures：任意字节都不 panic、会返回，重复调用结论相同；请求体是合法
-//     JSON 时结论还要和参照实现一致。种子是其他测试里用到的全部请求体及其截断。
+//     JSON 时结论还要和参照实现一致。种子是其他测试里用到的请求体及其截断。
 //   - TestDetectRequestFeatures_TruncatedBodies：每个种子在每个位置截断。
 //   - TestDetectRequestFeatures_MatchesReference：成千上万个随机生成的合法请求体，与
 //     encoding/json 整体解码后按同样规则判断的参照实现对照。
@@ -33,7 +34,8 @@ import (
 //
 // 发现的失败输入会写进 testdata/fuzz/FuzzDetectRequestFeatures/，之后每次 go test 都会重放。
 
-// officeExpectedBodies 汇总其他测试里写明了结论的请求体。
+// officeExpectedBodies 汇总其他测试里写明了结论的请求体。内容嗅探那张表另算，见
+// officePayloadBodies：它有一千多份，全拿来当模糊测试的种子，光过一遍种子就要半分钟。
 func officeExpectedBodies() (carries, plain []string) {
 	protocolCarries, protocolPlain := officeProtocolGroups()
 	for _, group := range slices.Concat(officeMissedGroups(), protocolCarries) {
@@ -93,6 +95,18 @@ func officeDetectSeedBodies() []string {
 	return append(bodies, officeNestedBody(8), officeNestedBody(31), officeNestedBody(200))
 }
 
+// officePayloadSeedBodies 从内容嗅探的表里每隔几份取一份当种子：各种文件、位置和写法都有。
+func officePayloadSeedBodies() []string {
+	carries, plain := officePayloadBodies()
+	var seeds []string
+	for index, body := range slices.Concat(carries, plain) {
+		if index%7 == 0 {
+			seeds = append(seeds, body)
+		}
+	}
+	return seeds
+}
+
 // checkOfficeDetection 检查识别在一份输入上的表现，返回它的结论。
 func checkOfficeDetection(t *testing.T, input []byte) bool {
 	t.Helper()
@@ -126,6 +140,9 @@ func FuzzDetectRequestFeatures(f *testing.F) {
 			f.Add([]byte(seed[:rng.Intn(len(seed))]))
 		}
 	}
+	for _, seed := range officePayloadSeedBodies() {
+		f.Add([]byte(seed))
+	}
 	f.Fuzz(func(t *testing.T, body []byte) {
 		carries := checkOfficeDetection(t, body)
 		// 扫描器从头往后读，认出附件就停：截掉后面一段只会少读，不会多认出东西。
@@ -140,7 +157,8 @@ func FuzzDetectRequestFeatures(f *testing.F) {
 // 每个种子在每个位置截断：不 panic，重复调用结论相同，截断后不会凭空多出特征。
 func TestDetectRequestFeatures_TruncatedBodies(t *testing.T) {
 	rng := rand.New(rand.NewSource(20261229))
-	seeds, prefixes := officeDetectSeedBodies(), 0
+	payloadCarries, payloadPlain := officePayloadBodies()
+	seeds, prefixes := slices.Concat(officeDetectSeedBodies(), payloadCarries, payloadPlain), 0
 	for _, seed := range seeds {
 		body := []byte(seed)
 		whole := DetectRequestFeatures(body) != nil
@@ -175,6 +193,8 @@ func TestDetectRequestFeatures_TruncatedBodies(t *testing.T) {
 // 参照实现自己先要对：其他测试里写明了结论的请求体，它得出的结论必须和写明的一样。
 func TestOfficeReference_AgreesWithExpectedBodies(t *testing.T) {
 	carries, plain := officeExpectedBodies()
+	payloadCarries, payloadPlain := officePayloadBodies()
+	carries, plain = slices.Concat(carries, payloadCarries), slices.Concat(plain, payloadPlain)
 	compared := 0
 	for _, set := range []struct {
 		want   bool
@@ -382,10 +402,12 @@ func (g *officeBodyGenerator) fileName() string {
 	return g.mangle(value)
 }
 
-// payload 是附件数据：多数很短，少数长过扫描器读开头的那一段。
+// payload 是附件数据：多数很短，少数长过扫描器读开头的那一段，偶尔是一份真的文件。
 func (g *officeBodyGenerator) payload() string {
 	const unit = "QUJDapplication/mswordRC9hfilenameQQ"
 	switch n := g.rng.Intn(100); {
+	case n < 4:
+		return g.filePayload()
 	case n < 85:
 		return unit[:4+g.rng.Intn(len(unit)-4)]
 	case n < 95:
@@ -393,6 +415,40 @@ func (g *officeBodyGenerator) payload() string {
 	default:
 		return strings.Repeat(unit, 130+g.rng.Intn(130))
 	}
+}
+
+// filePayload 是一份真文件的 Base64：一半上下是 Office 文档，其余是别的压缩包、图片、PDF。
+// 写法随机：哪套字符集、补不补位、折不折行、前面有没有空白和 data URL 的头、截在哪里。
+func (g *officeBodyGenerator) filePayload() string {
+	fixtures := officePayloadFixtures()
+	content := fixtures[g.rng.Intn(len(fixtures))].content
+	if g.chance(25) {
+		content = content[:g.rng.Intn(len(content)+1)]
+	}
+	text := []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding}[g.rng.Intn(4)].EncodeToString(content)
+	if g.chance(10) {
+		var wrapped strings.Builder
+		for len(text) > 76 {
+			wrapped.WriteString(text[:76] + g.pick("\n", "\r\n"))
+			text = text[76:]
+		}
+		text = wrapped.String() + text
+	}
+	if g.chance(8) {
+		text = text[:g.rng.Intn(len(text)+1)] + g.pick("", " 这是什么文件", "=", "\"", "é")
+	}
+	if g.chance(35) {
+		header := g.pick("data:", "data:", "DATA:", "Data:") + g.pick("", "application/zip", "application/octet-stream", "image/png", g.mediaType())
+		text = header + g.pick(";base64,", ";base64,", ",", ";charset=utf-8;base64,", ";name=a,b;base64,", ";", " ") + text
+	}
+	switch n := g.rng.Intn(100); {
+	case n < 10:
+		text = g.pick(" ", "\n", "\t\r\n ", "\u00a0") + text
+	case n < 14:
+		// 前面的空白长到读取上限附近。
+		text = strings.Repeat(g.pick(" ", "\n"), g.rng.Intn(2600)) + text
+	}
+	return text
 }
 
 func (g *officeBodyGenerator) dataURL() string {
@@ -450,6 +506,10 @@ func (g *officeBodyGenerator) text() string {
 	case 10:
 		return "line one\nline two\ttabbed\r\n\x00\x1f"
 	default:
+		if g.chance(15) {
+			// 正文整个就是一份文件的 Base64，或者以它开头。
+			return g.filePayload() + g.pick("", "", " 读一下")
+		}
 		return "plain words"
 	}
 }

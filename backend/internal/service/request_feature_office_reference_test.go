@@ -4,6 +4,8 @@ package service
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -12,8 +14,9 @@ import (
 )
 
 // 参照实现：用 encoding/json 把请求体整个解出来，再按 requestBodyCarriesOfficeDocument 的
-// 结构规则判断。它慢、要分配，只在测试里用来和顺着读的扫描器对照。类型表与扩展名表在这里
-// 另写了一份，不引用被测代码里的表。
+// 规则判断：附件位置上的类型、文件名和链接，加上任何位置的字符串值开头的内容嗅探。它慢、
+// 要分配，只在测试里用来和顺着读的扫描器对照。类型表、扩展名表和文件开头的判断在这里另写
+// 了一份，Base64 用 encoding/base64 解，不引用被测代码里的实现。
 
 // officeRefString 是解出来的一个字符串，带着它在请求体里两个引号之间的原文。
 type officeRefString struct {
@@ -114,8 +117,124 @@ func officeReferenceVerdict(body []byte) (carries, comparable bool) {
 	}
 	var reference officeReference
 	object, ok := root.(officeRefObject)
-	carries = ok && reference.object(object, 0, officeRefRoot)
-	return carries, !reference.beyondLimits
+	if !ok {
+		return false, true
+	}
+	structure := reference.object(object, 0, officeRefRoot)
+	payload := reference.payloadAnywhere(object)
+	return structure || payload, !reference.beyondLimits
+}
+
+// payloadAnywhere 报告树里有没有哪个字符串值的开头是 Office 文档的 Base64。键不看；位置、
+// 嵌套多深都不管。
+func (r *officeReference) payloadAnywhere(value any) bool {
+	found := false
+	switch value := value.(type) {
+	case officeRefString:
+		return r.payload(value)
+	case []any:
+		for _, element := range value {
+			found = r.payloadAnywhere(element) || found
+		}
+	case officeRefObject:
+		for _, member := range value {
+			found = r.payloadAnywhere(member.value) || found
+		}
+	}
+	return found
+}
+
+// payload 判断一个字符串值。扫描器只读原文开头的 requestFeatureMaxPayloadHeadBytes 字节：
+// 一个字节的内容最多要 6 个字节的原文（\uXXXX），所以解出来的前 sure 个字节它一定读到了。
+// 整个值算 Office 文档、只看这前 sure 个字节却认不出来时，结论取决于那个上限，不拿来对照。
+func (r *officeReference) payload(text officeRefString) bool {
+	whole := officeRefIsPayload(text.value)
+	const sure = (requestFeatureMaxPayloadHeadBytes - 12) / 6
+	if whole && len(text.raw) > requestFeatureMaxPayloadHeadBytes && !officeRefIsPayload(text.value[:min(len(text.value), sure)]) {
+		r.beyondLimits = true
+	}
+	return whole
+}
+
+// officeRefIsPayload 判断一个解出来的字符串开头是不是 Office 文档的 Base64：前面可以有空白，
+// 可以有 data URL 的头（第一个逗号之前的部分，写的什么类型都不看）。
+func officeRefIsPayload(value string) bool {
+	value = strings.TrimLeft(value, " \t\r\n")
+	if len(value) >= len("data:") && officeRefLower(value[:len("data:")]) == "data:" {
+		_, data, found := strings.Cut(value, ",")
+		if !found {
+			return false
+		}
+		value = data
+	}
+	content := officeRefBase64Start(value)
+	switch {
+	case bytes.HasPrefix(content, []byte("\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1")):
+		return true // OLE 复合文件
+	case bytes.HasPrefix(content, []byte(`{\rtf`)):
+		return true
+	case bytes.HasPrefix(content, []byte("PK\x03\x04")):
+		return officeRefIsOfficeZip(content)
+	}
+	return false
+}
+
+// officeRefBase64Start 用 encoding/base64 解出 value 开头那段 Base64 的前 512 个字节。空白
+// 去掉，URL 安全的字符换成标准的，碰到别的字符（含等号）就算 Base64 到头了。
+func officeRefBase64Start(value string) []byte {
+	const limit = 512
+	var text strings.Builder
+scan:
+	for i := 0; i < len(value) && text.Len() < limit*4/3+8; i++ {
+		switch c := value[i]; {
+		case c == ' ', c == '\t', c == '\r', c == '\n':
+		case c == '-':
+			text.WriteByte('+')
+		case c == '_':
+			text.WriteByte('/')
+		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '+', c == '/':
+			text.WriteByte(c)
+		default:
+			break scan
+		}
+	}
+	encoded := text.String()
+	if len(encoded)%4 == 1 {
+		// 落单的一个字符凑不出一个字节。
+		encoded = encoded[:len(encoded)-1]
+	}
+	content, err := base64.RawStdEncoding.DecodeString(encoded)
+	if err != nil {
+		panic(err)
+	}
+	return content[:min(len(content), limit)]
+}
+
+// officeRefIsOfficeZip 看 ZIP 第一个本地文件头里的条目：OOXML 的包，或 OpenDocument 的
+// mimetype。content 可能只是文件的开头一段。
+func officeRefIsOfficeZip(content []byte) bool {
+	const header = 30
+	if len(content) < header {
+		return false
+	}
+	nameLength := int(binary.LittleEndian.Uint16(content[26:28]))
+	extraLength := int(binary.LittleEndian.Uint16(content[28:30]))
+	rest := content[header:]
+	complete := len(rest) >= nameLength
+	name := string(rest[:min(len(rest), nameLength)])
+	lower := officeRefLower(name)
+	if complete && lower == "[content_types].xml" {
+		return true
+	}
+	for _, directory := range []string{"_rels/", "docprops/", "word/", "xl/", "ppt/", "customxml/"} {
+		if strings.HasPrefix(lower, directory) {
+			return true
+		}
+	}
+	if complete && name == "mimetype" && len(rest) >= nameLength+extraLength {
+		return bytes.HasPrefix(rest[nameLength+extraLength:], []byte("application/vnd.oasis.opendocument"))
+	}
+	return false
 }
 
 func (r *officeReference) list(value any, depth int, node officeRefNode) bool {
