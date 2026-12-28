@@ -79,8 +79,29 @@ func newAntigravityTestAccount(id int64, priority int, mapping map[string]any) *
 	}
 }
 
+// antigravityGeminiModelsOptions tunes serveAntigravityGeminiModelsWith. The
+// zero value is the setup serveAntigravityGeminiModels has always used: no
+// sticky cache, API key 7, streamGenerateContent and the plain request context.
+type antigravityGeminiModelsOptions struct {
+	cache       service.GatewayCache
+	apiKeyID    int64
+	action      string
+	wrapContext func(context.Context) context.Context
+}
+
 func serveAntigravityGeminiModels(t *testing.T, accounts []*service.Account, upstream service.HTTPUpstream, model, body string) *httptest.ResponseRecorder {
 	t.Helper()
+	return serveAntigravityGeminiModelsWith(t, accounts, upstream, model, body, antigravityGeminiModelsOptions{})
+}
+
+func serveAntigravityGeminiModelsWith(t *testing.T, accounts []*service.Account, upstream service.HTTPUpstream, model, body string, opts antigravityGeminiModelsOptions) *httptest.ResponseRecorder {
+	t.Helper()
+	if opts.apiKeyID == 0 {
+		opts.apiKeyID = 7
+	}
+	if opts.action == "" {
+		opts.action = "streamGenerateContent"
+	}
 	cfg := &config.Config{}
 	cfg.Gateway.MaxLineSize = 1024 * 1024
 	groupID := int64(88)
@@ -95,7 +116,7 @@ func serveAntigravityGeminiModels(t *testing.T, accounts []*service.Account, ups
 	t.Cleanup(bcs.Stop)
 	snapshot := service.NewSchedulerSnapshotService(&fakeSchedulerCache{accounts: accounts}, nil, nil, nil, nil)
 	accountRepo := &cachedBillingAccountRepo{accounts: byID}
-	gw := service.NewGatewayService(accountRepo, &fakeGroupRepo{group: group}, &cachedBillingUsageRepo{}, nil, userRepo, nil, nil, nil, cfg, snapshot, nil,
+	gw := service.NewGatewayService(accountRepo, &fakeGroupRepo{group: group}, &cachedBillingUsageRepo{}, nil, userRepo, nil, nil, opts.cache, cfg, snapshot, nil,
 		service.NewBillingService(cfg, nil), nil, bcs, nil, nil, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	agySvc := service.NewAntigravityGatewayService(accountRepo, nil, snapshot, service.NewAntigravityTokenProvider(accountRepo, nil, nil), nil, upstream, service.NewSettingService(&geminiSignatureSettingRepoStub{}, cfg), nil)
 	h := &GatewayHandler{
@@ -105,14 +126,18 @@ func serveAntigravityGeminiModels(t *testing.T, accounts []*service.Account, ups
 		concurrencyHelper:         NewConcurrencyHelper(service.NewConcurrencyService(&fakeConcurrencyCache{}), SSEPingFormatNone, 0),
 		maxAccountSwitchesGemini:  3,
 	}
-	apiKey := &service.APIKey{ID: 7, UserID: 3, GroupID: &groupID, Group: group, Status: service.StatusActive, User: &service.User{ID: 3, Concurrency: 10, Balance: 100}}
+	apiKey := &service.APIKey{ID: opts.apiKeyID, UserID: 3, GroupID: &groupID, Group: group, Status: service.StatusActive, User: &service.User{ID: 3, Concurrency: 10, Balance: 100}}
 
 	gin.SetMode(gin.TestMode)
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
-	req := httptest.NewRequest(http.MethodPost, "/antigravity/v1beta/models/"+model+":streamGenerateContent", strings.NewReader(body))
-	c.Request = req.WithContext(context.WithValue(req.Context(), ctxkey.Group, group))
-	c.Params = gin.Params{{Key: "modelAction", Value: "/" + model + ":streamGenerateContent"}}
+	req := httptest.NewRequest(http.MethodPost, "/antigravity/v1beta/models/"+model+":"+opts.action, strings.NewReader(body))
+	reqCtx := context.WithValue(req.Context(), ctxkey.Group, group)
+	if opts.wrapContext != nil {
+		reqCtx = opts.wrapContext(reqCtx)
+	}
+	c.Request = req.WithContext(reqCtx)
+	c.Params = gin.Params{{Key: "modelAction", Value: "/" + model + ":" + opts.action}}
 	c.Set(string(middleware.ContextKeyAPIKey), apiKey)
 	c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: apiKey.UserID, Concurrency: 10})
 	c.Set(string(middleware.ContextKeyForcePlatform), service.PlatformAntigravity)
