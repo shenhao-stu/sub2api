@@ -2142,6 +2142,14 @@ func normalizeOpenAIResponsesCompatibilityBodyWithOptions(body []byte, account *
 			}
 		}
 	}
+	if opts.WebSocket {
+		if next, stripped, err := normalizeC2AState(normalized, account); err != nil {
+			return body, false, err
+		} else if stripped {
+			normalized = next
+			changed = true
+		}
+	}
 	if next, dropped, err := dropOpenAIPlaceholderTools(normalized); err != nil {
 		return body, false, err
 	} else if dropped {

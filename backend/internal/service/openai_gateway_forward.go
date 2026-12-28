@@ -17,6 +17,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openaivideo"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
+	"go.uber.org/zap"
 )
 
 // Forward forwards request to OpenAI API
@@ -135,6 +136,16 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	} else if toolSchemaSanitized {
 		body = sanitizedToolBody
 	}
+	if next, changed, stateErr := normalizeC2AState(body, account); stateErr != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{
+			"type": "invalid_request_error", "code": "provider_context_not_transferable", "param": "input", "message": stateErr.Error(),
+		}})
+		return nil, stateErr
+	} else if changed {
+		body = next
+		logger.FromContext(ctx).Info("openai.c2a_foreign_reasoning_removed", zap.Int64("account_id", account.ID))
+	}
+
 	if account.IsOpenAIOAuthLike() {
 		reasoningBody, reasoningChanged, reasoningErr := normalizeOpenAIResponsesReasoningMode(body, account.GetMappedModel(gjson.GetBytes(body, "model").String()))
 		if reasoningErr != nil {

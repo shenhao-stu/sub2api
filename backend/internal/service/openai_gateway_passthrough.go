@@ -1773,6 +1773,12 @@ func openAIStreamFailureStatus(payload []byte, message string) int {
 		return http.StatusBadRequest
 	}
 	switch semanticStatus {
+	case http.StatusBadRequest:
+		// A deterministic validation event carried in SSE has no HTTP 502.
+		// Keep explicit authentication and rate-limit statuses authoritative.
+		if openAIStreamFailedEventErrorCode(payload) == "invalid_encrypted_content" {
+			return http.StatusBadRequest
+		}
 	case http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests, 529:
 		return semanticStatus
 	case http.StatusServiceUnavailable:
@@ -2186,6 +2192,21 @@ func (s *OpenAIGatewayService) recordOpenAIStreamUpstreamErrorWithStatus(
 	message = sanitizeUpstreamErrorMessage(strings.TrimSpace(message))
 	if message == "" {
 		message = "OpenAI upstream response failed"
+	}
+	if statusCode == http.StatusBadRequest && openAIStreamFailedEventErrorCode(payload) == "invalid_encrypted_content" {
+		// Never copy an echoed envelope fragment into an Ops record. Keep
+		// token counters intact and leave the caller's event unchanged.
+		message = "invalid_encrypted_content: prior reasoning state could not be verified"
+		for _, path := range []string{"response.error.message", "error.message", "message"} {
+			if gjson.GetBytes(payload, path).Exists() {
+				updated, err := sjson.SetBytes(payload, path, message)
+				if err != nil {
+					payload = nil
+					break
+				}
+				payload = updated
+			}
+		}
 	}
 	detail := ""
 	if len(payload) > 0 && s != nil && s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
