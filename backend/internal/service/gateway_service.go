@@ -629,6 +629,8 @@ type AccountSelectionResult struct {
 	stickySessionCleared bool
 	// stickySessionBound 标记本次选号在转发前向缓存写入了当前选中账号的临时粘性绑定。
 	stickySessionBound bool
+	// stickyReplaceable lists the bindings this request may overwrite on a relay account.
+	stickyReplaceable []int64
 	// profitGate 携带本次选号真实生效的利润门（无门为 nil）。门安装在调度栈的
 	// 局部 ctx 上，handler 必须经 ContextWithSelectionProfitGate 重放后才能在
 	// 调度栈之外做抢槽后终检与准入后粘性绑定。
@@ -1084,6 +1086,8 @@ type stickySelectionTrackerKey struct{}
 
 type stickySelectionTracker struct {
 	initialAccountID int64
+	movedAccountID   int64              // the binding seen when it had changed since the request read it
+	excluded         map[int64]struct{} // accounts the request gave up on
 	initialKnown     bool
 	cleared          bool
 	bound            bool

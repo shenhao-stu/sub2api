@@ -76,8 +76,17 @@ func TestNativeBusyAdmissionDoesNotRetryOrCoolAccount(t *testing.T) {
 				require.Equal(t, 1, repo.cooldowns)
 				return
 			}
-			require.False(t, errors.As(err, &failover))
 			require.Zero(t, repo.cooldowns)
+			if tc.passthrough && (tc.code == nativeSessionCapacity || tc.code == nativeMemoryPressure) {
+				// The handler may offer the request to one other account; the answer is its to write.
+				require.ErrorAs(t, err, &failover)
+				require.Equal(t, NativeSeatNoRoom, failover.Reason)
+				require.True(t, failover.ExcludeFromRetry)
+				require.False(t, rec.Result().Header.Get("Retry-After") != "" || c.Writer.Written())
+				require.True(t, WriteNativeSeatRefusal(c, failover))
+			} else {
+				require.False(t, errors.As(err, &failover))
+			}
 			require.Equal(t, 429, rec.Code)
 			require.Contains(t, rec.Body.String(), `"code":"`+tc.code+`"`)
 			require.Equal(t, "1", rec.Header().Get("Retry-After"))

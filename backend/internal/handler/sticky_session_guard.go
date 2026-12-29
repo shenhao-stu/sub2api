@@ -16,6 +16,7 @@ type stickyGroupRollbackState struct {
 	initialAccountID int64
 	cleared          bool
 	tentativeAccount int64
+	failedAccounts   []int64 // relay accounts that failed this request
 }
 
 // stickySessionRollbackGuard tracks per-group tentative sticky bindings written
@@ -112,6 +113,17 @@ func (g *stickySessionRollbackGuard) MarkAccountCleared(groupID *int64, accountI
 	}
 }
 
+// MarkAccountFailed records that a relay account could not run this request. The
+// account that answers instead holds the conversation's prompt cache from then on.
+func (g *stickySessionRollbackGuard) MarkAccountFailed(groupID *int64, account *service.Account) {
+	if g == nil || g.sessionKey == "" || !account.IsAnthropicAPIKeyPassthroughEnabled() {
+		return
+	}
+	if st := g.stateFor(groupID); !slices.Contains(st.failedAccounts, account.ID) {
+		st.failedAccounts = append(st.failedAccounts, account.ID)
+	}
+}
+
 func (g *stickySessionRollbackGuard) ShouldRefreshOnSuccess(groupID *int64, accountID int64) bool {
 	if g == nil || g.sessionKey == "" || accountID <= 0 {
 		return false
@@ -123,7 +135,7 @@ func (g *stickySessionRollbackGuard) ShouldRefreshOnSuccess(groupID *int64, acco
 	if !ok || !st.initialized || !st.initialKnown {
 		return true
 	}
-	return st.initialAccountID == 0 || st.initialAccountID == accountID
+	return st.initialAccountID == 0 || st.initialAccountID == accountID || slices.Contains(st.failedAccounts, st.initialAccountID)
 }
 
 func (g *stickySessionRollbackGuard) ReplaceableAccountIDs(groupID *int64, servedAccountID int64, base []int64) []int64 {
@@ -132,11 +144,13 @@ func (g *stickySessionRollbackGuard) ReplaceableAccountIDs(groupID *int64, serve
 		return out
 	}
 	st, ok := g.byGroup[stickyGroupKey(groupID)]
-	if !ok || st.tentativeAccount <= 0 || st.tentativeAccount == servedAccountID {
+	if !ok {
 		return out
 	}
-	if !slices.Contains(out, st.tentativeAccount) {
-		out = append(out, st.tentativeAccount)
+	for _, id := range append([]int64{st.tentativeAccount}, st.failedAccounts...) {
+		if id > 0 && id != servedAccountID && !slices.Contains(out, id) {
+			out = append(out, id)
+		}
 	}
 	return out
 }

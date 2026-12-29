@@ -190,6 +190,9 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 			defer resp.Body.Close()
 			return s.handleErrorResponse(ctx, resp, c, account, input.RequestModel)
 		}
+		if failover := s.nativeSeatRefusal(c, account, resp); failover != nil {
+			return nil, failover
+		}
 		if result, err, handled := s.handleSessionAdmissionResponse(c, account, resp, input.OriginalModel, input.RequestModel, input.RequestStream, input.StartTime); handled {
 			return result, err
 		}
