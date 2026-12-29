@@ -382,7 +382,7 @@ func TestRequestFeatureScanner_StringEnd(t *testing.T) {
 				body[i] = alphabet[rng.Intn(len(alphabet))]
 			}
 		}
-		scanner := requestFeatureScanner{body: body}
+		scanner := requestFeatureScanner{body: body, linkParameters: requestFeatureMaxLinkParameters}
 		require.Equal(t, reference(body), scanner.stringEnd(0), "%q", body)
 	}
 }

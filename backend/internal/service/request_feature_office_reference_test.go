@@ -107,6 +107,8 @@ const (
 // 把 beyondLimits 置位，这样的请求体不拿来对照。
 type officeReference struct {
 	beyondLimits bool
+	// 看过的链接一共有多少个参数。
+	linkParameters int
 }
 
 // officeReferenceVerdict 返回参照实现的结论。comparable 为 false 表示请求体不是合法 JSON，
@@ -400,6 +402,7 @@ var (
 	}
 	officeRefPercentEscape = regexp.MustCompile(`%[0-9A-Fa-f]{2}`)
 	// 链接开头的 scheme://authority 或 //authority，前面可以有空白。authority 到下一个斜杠为止。
+	officeRefSeparator = regexp.MustCompile(`[?&;]|%(?:25)*(?:26|3[BbFf])`)
 	officeRefAuthority = regexp.MustCompile(`^[ \t\r\n]*(?:[A-Za-z][A-Za-z0-9+.-]*:)?//[^/]*`)
 )
 
@@ -470,14 +473,20 @@ func officeRefHasAuthority(link string) bool {
 	return officeRefAuthority.MatchString(link)
 }
 
-// officeRefLinkName 取链接路径里的文件名：主机名不是路径，先去掉；结尾的斜杠不算，最后一段
-// 分号之前的部分，解掉百分号编码。path 是链接里 ? 和 # 之前的部分。
-func officeRefLinkName(path string) string {
-	path = strings.TrimPrefix(path, officeRefAuthority.FindString(path))
+// officeRefLinkNames 取链接路径里可能的文件名：主机名不是路径，先去掉（file:// 和
+// attachment:// 后面没有斜杠时，那一段是文件名，不去掉）；结尾的斜杠不算；最后一段的整段
+// 和分号之前的部分各算一个，解掉百分号编码。path 是链接里 ? 和 # 之前的部分。
+func officeRefLinkNames(path string) []string {
+	host := officeRefAuthority.FindString(path)
+	scheme := officeRefLower(strings.TrimLeft(host, " \t\r\n"))
+	hostless := strings.HasPrefix(scheme, "file://") || strings.HasPrefix(scheme, "attachment://")
+	if !hostless || len(host) < len(path) {
+		path = strings.TrimPrefix(path, host)
+	}
 	path = strings.TrimRight(path, "/")
 	segment := path[strings.LastIndex(path, "/")+1:]
-	segment, _, _ = strings.Cut(segment, ";")
-	return officeRefPercentDecode(segment)
+	before, _, _ := strings.Cut(segment, ";")
+	return []string{officeRefPercentDecode(segment), officeRefPercentDecode(before)}
 }
 
 func (r *officeReference) mediaType(text officeRefString) bool {
@@ -525,7 +534,16 @@ func (r *officeReference) link(text officeRefString) bool {
 	if len(text.raw) > requestFeatureMaxNameBytes {
 		r.beyondLimits = true
 	}
+	if r.linkParameters += officeRefParameters(value); r.linkParameters > requestFeatureMaxLinkParameters {
+		r.beyondLimits = true
+	}
 	return officeRefIsLink(value, 0)
+}
+
+// officeRefParameters 返回一个链接连同套着的链接最多有多少个参数：数参数的分隔符，写成百分号
+// 编码的（套几层都行）也算。
+func officeRefParameters(link string) int {
+	return 3 + len(officeRefSeparator.FindAllString(link, -1))
 }
 
 // officeRefIsLink 报告一个链接里有没有 Office 的文件名。片段不看。文件名在路径的最后一段
@@ -534,8 +552,10 @@ func (r *officeReference) link(text officeRefString) bool {
 func officeRefIsLink(link string, depth int) bool {
 	link, _, _ = strings.Cut(link, "#")
 	path, query, _ := strings.Cut(link, "?")
-	if officeRefIsFileName(officeRefLinkName(path)) {
-		return true
+	for _, name := range officeRefLinkNames(path) {
+		if officeRefIsFileName(name) {
+			return true
+		}
 	}
 	if depth >= 3 {
 		return false

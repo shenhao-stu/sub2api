@@ -11,7 +11,8 @@ import (
 // 字符串值，三条规则各看一遍：
 //
 //   - 不 panic，不改输入；
-//   - 结论和参照实现一致：它用 strings、regexp 另写了一遍，不引用被测代码；
+//   - 结论和参照实现一致：它用 strings、regexp 另写了一遍，不引用被测代码。参数多到扫描器
+//     不逐个看的链接，扫描器只许多认，不许漏认；
 //   - 链接只读到一半时（超过了解码上限）不会比读完整的多认出东西。
 //
 // 种子是三张表里的全部值。运行方式：
@@ -33,8 +34,9 @@ func FuzzRequestFeatureOfficeLink(f *testing.F) {
 		input := []byte(value)
 		input = input[:len(input):len(input)]
 
-		link := requestFeatureOfficeLink(input, true, 0)
-		if want := officeRefIsLink(value, 0); want != link {
+		budget := requestFeatureMaxLinkParameters
+		link := requestFeatureOfficeLink(input, true, 0, &budget)
+		if want := officeRefIsLink(value, 0); want != link && !(link && officeRefParameters(value) > requestFeatureMaxLinkParameters) {
 			t.Fatalf("link: scanner says %v, reference says %v", link, want)
 		}
 		name := requestFeatureOfficeFileName(input)
@@ -50,7 +52,8 @@ func FuzzRequestFeatureOfficeLink(f *testing.F) {
 		}
 		if !link {
 			for _, cut := range []int{len(input) / 4, len(input) / 2, len(input) - 1} {
-				if cut >= 0 && requestFeatureOfficeLink(input[:cut:cut], false, 0) {
+				budget := requestFeatureMaxLinkParameters
+				if cut >= 0 && requestFeatureOfficeLink(input[:cut:cut], false, 0, &budget) {
 					t.Fatalf("the first %d bytes hold a document name but the whole link does not", cut)
 				}
 			}

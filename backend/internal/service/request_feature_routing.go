@@ -101,7 +101,10 @@ func requestFeaturesSupportedBy(ctx context.Context, account *Account) bool {
 // 结构看：只看真正承载附件的位置，正文、工具声明、工具调用的参数与结果里出现同样的字样
 // 不算。数据本身按内容看：任何位置的字符串值，开头是 Office 文档的 Base64 就算，不管它
 // 放在哪个键下面、旁边写的是什么类型。请求体顺着读一遍，不整体反序列化，附件数据不
-// 复制，分配量与请求体大小无关。
+// 复制。
+//
+// 耗时与请求体大小成正比，最坏的构造每 MiB 约十毫秒；分配的内存只来自写成转义的类型、
+// 文件名和链接，每个至多 requestFeatureMaxNameBytes 字节，加起来不超过请求体本身。
 //
 // 两条线的取舍不一样，是因为认错的代价不一样：多认了，这个请求只是不去兜底上游；漏认了，
 // 文档会被交给读不了它的上游。所以拿不准时算有；但只是提到文件名或类型的文字不算，否则
@@ -213,8 +216,13 @@ const (
 	requestFeatureMaxNameBytes      = 4096
 	// 扫描器认识的键里最长的是 generate_content_request，24 个字节。
 	requestFeatureMaxKnownKeyBytes = 32
+	// 百分号解码用的缓冲区每次都要清零。一个链接里可以有上千个很短的参数，不超过这个长度的
+	// 用小缓冲区，免得时间都花在清零上。
+	requestFeatureShortTextBytes = 64
 	// 链接查询串里参数的值可以又是一个链接，最多往里看这么多层。
 	requestFeatureMaxLinkDepth = 3
+	// 整个请求体的链接里最多细看这么多个可能带扩展名的参数，见 requestFeatureOfficeLink。
+	requestFeatureMaxLinkParameters = 1 << 14
 	// 内容嗅探对每个字符串只读开头这么多字节的原文：开头的空白、data URL 的头和 Base64 都算
 	// 在里面。Base64 最多解出 requestFeatureMaxPayloadBytes 字节，够放 ZIP 的第一个本地文件头
 	// （30 字节）、条目的名字和 mimetype 条目的内容。
@@ -262,6 +270,8 @@ type requestFeatureObjectState struct {
 
 type requestFeatureScanner struct {
 	body []byte
+	// 链接里还能细看多少个参数，见 requestFeatureOfficeLink。
+	linkParameters int
 }
 
 // requestBodyCarriesOfficeDocument 报告请求体是否带了 Office 文档（OOXML、旧版二进制、
@@ -311,10 +321,12 @@ type requestFeatureScanner struct {
 //   - 超过长度上限的部分：文件名与链接只读前 requestFeatureMaxNameBytes 字节，链接里参数
 //     值套链接只看 requestFeatureMaxLinkDepth 层，嵌套只走 requestFeatureMaxDepth 层
 //     （更深的内容只做第二条）。
+//
+// 反过来，请求体的链接里可能带扩展名的参数超过 requestFeatureMaxLinkParameters 个时算有。
 func requestBodyCarriesOfficeDocument(body []byte) bool {
 	// 有的客户端在请求体最前面放一个 UTF-8 的 BOM。
 	body = bytes.TrimPrefix(body, requestFeatureUTF8BOM)
-	s := requestFeatureScanner{body: body}
+	s := requestFeatureScanner{body: body, linkParameters: requestFeatureMaxLinkParameters}
 	i := s.skipSpace(0)
 	if i >= len(body) || body[i] != '{' {
 		return false
@@ -535,7 +547,7 @@ func (s *requestFeatureScanner) member(key []byte, i, depth int, node requestFea
 			return -1, false
 		}
 		raw := body[i+1 : end]
-		return end + 1, requestFeatureOfficePayloadValue(raw) || requestFeatureStringMember(key, raw, node, state)
+		return end + 1, requestFeatureOfficePayloadValue(raw) || s.stringMember(key, raw, node, state)
 	}
 	switch node {
 	case requestFeatureNodeRoot:
@@ -579,7 +591,7 @@ func (s *requestFeatureScanner) member(key []byte, i, depth int, node requestFea
 			}
 		case "file_data", "image_url", "file_url":
 			// Gemini 的 file_data 是对象；Responses 的 file_data、image_url、file_url 是字符串，
-			// 在 requestFeatureStringMember 里看。
+			// 在 stringMember 里看。
 			state.attachment = true
 			if body[i] == '{' {
 				return s.list(i, depth, requestFeatureNodeAttachment)
@@ -619,9 +631,9 @@ func requestFeatureFoldKey(dst, key []byte) []byte {
 	return key
 }
 
-// requestFeatureStringMember 处理值是字符串的键值：key 已经换成小写，raw 是两个引号之间的
+// stringMember 处理值是字符串的键值：key 已经换成小写，raw 是两个引号之间的
 // 原始字节。返回是否认出了 Office 文档；要等对象看完才能下结论的线索记在 state 里。
-func requestFeatureStringMember(key, raw []byte, node requestFeatureNode, state *requestFeatureObjectState) bool {
+func (s *requestFeatureScanner) stringMember(key, raw []byte, node requestFeatureNode, state *requestFeatureObjectState) bool {
 	switch node {
 	case requestFeatureNodePart:
 		switch string(key) {
@@ -631,7 +643,7 @@ func requestFeatureStringMember(key, raw []byte, node requestFeatureNode, state 
 			return requestFeatureOfficeDataURL(raw)
 		case "image_url", "file_url":
 			state.attachment = true
-			return requestFeatureOfficeURL(raw)
+			return s.officeURL(raw)
 		case "file_id":
 			state.attachment = true
 		case "type":
@@ -660,7 +672,7 @@ func requestFeatureStringMember(key, raw []byte, node requestFeatureNode, state 
 		case "filename", "file_name", "displayname", "display_name", "name":
 			return requestFeatureOfficeFileNameValue(raw)
 		case "url", "file_url", "fileuri", "file_uri":
-			return requestFeatureOfficeURL(raw)
+			return s.officeURL(raw)
 		case "data", "file_data":
 			// Messages 的纯文本文档（source.type 为 text）把正文放在 data 里，要等看到 type 再定。
 			if requestFeatureOfficeDataURL(raw) {
@@ -1081,14 +1093,14 @@ func requestFeatureTrimFileName(name []byte) []byte {
 	}
 }
 
-// requestFeatureOfficeURL 判断一个附件链接是否指向 Office 文档：它是 Office 类型的
+// officeURL 判断一个附件链接是否指向 Office 文档：它是 Office 类型的
 // data URL，或者按 requestFeatureOfficeLink 看带着 Office 的文件名。
-func requestFeatureOfficeURL(raw []byte) bool {
+func (s *requestFeatureScanner) officeURL(raw []byte) bool {
 	value, complete := requestFeatureDecodeString(raw, requestFeatureMaxNameBytes)
 	if _, isDataURL := requestFeatureDataURLMediaType(value); isDataURL {
 		return requestFeatureOfficeDataURLPrefix(value)
 	}
-	return requestFeatureOfficeLink(value, complete, 0)
+	return requestFeatureOfficeLink(value, complete, 0, &s.linkParameters)
 }
 
 // requestFeatureOfficeLink 判断一个链接里有没有 Office 的文件名。# 之后的片段不看，其余
@@ -1107,7 +1119,11 @@ func requestFeatureOfficeURL(raw []byte) bool {
 //
 // complete 为 false 表示 value 只是链接的开头（超过了解码上限）：还没写完的那一段不看，
 // 它后面可能还有别的扩展名。depth 是这个链接套在几层查询串里。
-func requestFeatureOfficeLink(value []byte, complete bool, depth int) bool {
+//
+// budget 是还能细看多少个参数，整个请求体共用一份，套着的链接也从里面扣。用完就不再看，按
+// "拿不准时算有"处理。正常的请求体用不完；没有这个上限，塞满短参数的请求体每 MiB 要花几十
+// 毫秒。
+func requestFeatureOfficeLink(value []byte, complete bool, depth int, budget *int) bool {
 	if fragment := bytes.IndexByte(value, '#'); fragment >= 0 {
 		value, complete = value[:fragment], true
 	}
@@ -1122,29 +1138,48 @@ func requestFeatureOfficeLink(value []byte, complete bool, depth int) bool {
 		return false
 	}
 	for query := value[question+1:]; ; {
-		parameter := query
-		end := bytes.IndexAny(query, "&;")
-		if end >= 0 {
-			parameter = query[:end]
-		} else if !complete {
+		end, dotted := requestFeatureLinkParameterEnd(query)
+		if end == len(query) && !complete {
 			return false
 		}
-		if equals := bytes.IndexByte(parameter, '='); equals >= 0 {
-			parameter = parameter[equals+1:]
+		if dotted {
+			parameter := query[:end]
+			if equals := bytes.IndexByte(parameter, '='); equals >= 0 {
+				parameter = parameter[equals+1:]
+			}
+			if *budget--; *budget < 0 || requestFeatureOfficeLinkParameter(parameter, depth, budget) {
+				return true
+			}
 		}
-		if requestFeatureOfficeLinkParameter(parameter, depth) {
-			return true
-		}
-		if end < 0 {
+		if end == len(query) {
 			return false
 		}
 		query = query[end+1:]
 	}
 }
 
+// requestFeatureLinkParameterEnd 返回查询串里第一个参数的长度。dotted 报告参数里有没有点号，
+// 或者能解出点号的 %2（%2E，以及再套一层的 %252E）：没有就不可能带扩展名，不用再看。一个
+// 链接里可以有上千个很短的参数，逐个细看很慢。
+func requestFeatureLinkParameterEnd(query []byte) (end int, dotted bool) {
+	for i, c := range query {
+		switch c {
+		case '&', ';':
+			return i, dotted
+		case '.':
+			dotted = true
+		case '%':
+			dotted = dotted || i+1 < len(query) && query[i+1] == '2'
+		}
+	}
+	return len(query), dotted
+}
+
 // requestFeatureLinkPath 返回链接里主机名之后的部分。链接以 scheme://authority 或
 // //authority 开头时（前面可以有空白），authority 是主机名连同用户名和端口，到下一个斜杠
-// 为止，它不是路径，更不是文件名：返回从那个斜杠开始的部分，没有就是空的。其余的写法
+// 为止，它不是路径，更不是文件名：返回从那个斜杠开始的部分，没有就是空的。例外
+// 是 file://a.docx 和 attachment://a.docx：这两种没有主机，后面又没有斜杠时，那一段就是
+// 文件名，返回它。其余的写法
 // （a.docx、dir/a.docx、/x/a.docx、mailto:a）没有 authority，原样返回。
 func requestFeatureLinkPath(link []byte) (path []byte, authority bool) {
 	rest := bytes.TrimLeft(link, " \t\r\n")
@@ -1157,7 +1192,10 @@ func requestFeatureLinkPath(link []byte) (path []byte, authority bool) {
 		}
 		scheme++
 	}
+	named := false
 	if scheme > 0 && scheme < len(rest) && rest[scheme] == ':' {
+		name := rest[:scheme]
+		named = requestFeatureEqualFold(name, []byte("file")) || requestFeatureEqualFold(name, []byte("attachment"))
 		rest = rest[scheme+1:]
 	} else if scheme > 0 {
 		return link, false
@@ -1167,25 +1205,38 @@ func requestFeatureLinkPath(link []byte) (path []byte, authority bool) {
 	}
 	rest = rest[2:]
 	slash := bytes.IndexByte(rest, '/')
-	if slash < 0 {
-		return nil, true
+	if slash >= 0 {
+		return rest[slash:], true
 	}
-	return rest[slash:], true
+	if named {
+		return rest, true
+	}
+	return nil, true
 }
 
 // requestFeatureOfficeLinkName 判断链接路径的最后一段是否是 Office 的文件名。link 是链接里
 // ? 和 # 之前的部分。主机名不算（见 requestFeatureLinkPath），结尾的斜杠不算一段
-// （/files/a.docx/），段里分号之后是参数（a.docx;jsessionid=1），百分号编码先解开
-// （a%2Edocx、%E6%8A%A5%E5%91%8A.docx%20）。
+// （/files/a.docx/），百分号编码先解开（a%2Edocx、%E6%8A%A5%E5%91%8A.docx%20）。段里的分号
+// 可能是参数的开头（a.docx;jsessionid=1），也可能是名字的一部分（Q3;Q4-report.docx）：
+// 整段和分号之前各看一次，有一个是就算。
 func requestFeatureOfficeLinkName(link []byte) bool {
 	path, _ := requestFeatureLinkPath(link)
 	path = bytes.TrimRight(path, "/")
 	segment := path[bytes.LastIndexByte(path, '/')+1:]
-	if semicolon := bytes.IndexByte(segment, ';'); semicolon >= 0 {
-		segment = segment[:semicolon]
+	if requestFeatureOfficeLinkSegment(segment) {
+		return true
 	}
+	semicolon := bytes.IndexByte(segment, ';')
+	return semicolon >= 0 && requestFeatureOfficeLinkSegment(segment[:semicolon])
+}
+
+func requestFeatureOfficeLinkSegment(segment []byte) bool {
 	if bytes.IndexByte(segment, '%') < 0 {
 		return requestFeatureOfficeFileName(segment)
+	}
+	if len(segment) <= requestFeatureShortTextBytes {
+		var buffer [requestFeatureShortTextBytes]byte
+		return requestFeatureOfficeFileName(requestFeatureAppendPercentDecoded(buffer[:0], segment, false))
 	}
 	var buffer [requestFeatureMaxNameBytes]byte
 	return requestFeatureOfficeFileName(requestFeatureAppendPercentDecoded(buffer[:0], segment, false))
@@ -1201,10 +1252,22 @@ func requestFeatureOfficeLinkName(link []byte) bool {
 //     requestFeatureMaxLinkDepth 层。
 //
 // depth 是这个查询串所在的链接套了几层。
-func requestFeatureOfficeLinkParameter(value []byte, depth int) bool {
-	if bytes.IndexAny(value, "%+") >= 0 {
-		var buffer [requestFeatureMaxNameBytes]byte
-		value = requestFeatureAppendPercentDecoded(buffer[:0], value, true)
+func requestFeatureOfficeLinkParameter(value []byte, depth int, budget *int) bool {
+	if bytes.IndexAny(value, "%+") < 0 {
+		return requestFeatureOfficeDecodedLinkParameter(value, depth, budget)
+	}
+	if len(value) <= requestFeatureShortTextBytes {
+		var buffer [requestFeatureShortTextBytes]byte
+		return requestFeatureOfficeDecodedLinkParameter(requestFeatureAppendPercentDecoded(buffer[:0], value, true), depth, budget)
+	}
+	var buffer [requestFeatureMaxNameBytes]byte
+	return requestFeatureOfficeDecodedLinkParameter(requestFeatureAppendPercentDecoded(buffer[:0], value, true), depth, budget)
+}
+
+func requestFeatureOfficeDecodedLinkParameter(value []byte, depth int, budget *int) bool {
+	if bytes.IndexAny(value, "/?#;%") < 0 {
+		// 只是一个名字，下面两种看法是一回事。
+		return requestFeatureOfficeFileName(value)
 	}
 	if _, authority := requestFeatureLinkPath(value); !authority {
 		name := value
@@ -1215,7 +1278,7 @@ func requestFeatureOfficeLinkParameter(value []byte, depth int) bool {
 			return true
 		}
 	}
-	return requestFeatureOfficeLink(value, true, depth+1)
+	return requestFeatureOfficeLink(value, true, depth+1, budget)
 }
 
 // requestFeatureAppendPercentDecoded 把 text 做百分号解码后追加到 dst：%XX 换成对应的字节，
