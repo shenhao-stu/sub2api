@@ -59,6 +59,11 @@ const (
 
 func (p *seatPool) turn(t *testing.T, path, user, session, messages string) *httptest.ResponseRecorder {
 	t.Helper()
+	return p.turnWith(t, path, user, session, messages, "")
+}
+
+func (p *seatPool) turnWith(t *testing.T, path, user, session, messages, options string) *httptest.ResponseRecorder {
+	t.Helper()
 	p.upstream.seen = nil
 	metadata := ""
 	if session != "" {
@@ -67,7 +72,7 @@ func (p *seatPool) turn(t *testing.T, path, user, session, messages string) *htt
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
 	c.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(
-		fmt.Sprintf(`{"model":"claude-opus-4-6","max_tokens":16,%s"messages":[%s]}`, metadata, messages)))
+		fmt.Sprintf(`{"model":"claude-opus-4-6","max_tokens":16,%s%s"messages":[%s]}`, options, metadata, messages)))
 	c.Request.Header.Set("Content-Type", "application/json")
 	c.Request = c.Request.WithContext(service.WithAccountAffinityTags(c.Request.Context(), []string{"getoken:" + user}))
 	gid := p.group.ID
@@ -139,6 +144,37 @@ func TestConversationThatOverflowedStaysShared(t *testing.T) {
 	require.Equal(t, []int64{seatHome}, p.servedBy(t, "7", sessionA, firstTurn))
 	require.Equal(t, seatPeer, p.cache.owners[key], "the late answer does not take the session back")
 	require.Equal(t, []int64{seatPeer}, p.servedBy(t, "7", sessionA, nextTurn), "even while the binding still names it")
+}
+
+// brokenStream is an answer the client has begun to read when the upstream goes away.
+const brokenStream = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-4-6\",\"content\":[],\"usage\":{\"input_tokens\":7,\"output_tokens\":1}}}\n\n" +
+	"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"half an\"}}\n\n"
+
+func (p *seatPool) breaks(t *testing.T, account int64, session, messages string) {
+	t.Helper()
+	p.answer(account, nil, seatReply{status: 200, body: brokenStream, header: map[string]string{"Content-Type": "text/event-stream"}})
+	rec := p.turnWith(t, "/v1/messages", "7", session, messages, `"stream":true,`)
+	require.Contains(t, rec.Body.String(), "half an")
+	require.Equal(t, []int64{account}, p.upstream.seen)
+	p.answer(account, nil, seatReply{status: 200, body: seatOK})
+	p.cache.accountID = 0
+}
+
+func TestAnswerCutShortCountsForTheConversation(t *testing.T) {
+	p := newOwnSessionPool(t)
+	p.breaks(t, seatHome, sessionA, firstTurn)
+	require.Equal(t, []int64{seatHome}, p.servedBy(t, "7", sessionA, nextTurn), "its own first answer broke off")
+
+	p.accounts[0].Schedulable = false
+	p.cache.accountID = 0
+	p.breaks(t, seatPeer, sessionA, nextTurn)
+	p.accounts[0].Schedulable = true
+	require.Equal(t, []int64{seatPeer}, p.servedBy(t, "7", sessionA, nextTurn), "the shared account's half answer is in the history")
+}
+
+func TestPrefillIsNoHistory(t *testing.T) {
+	p := newOwnSessionPool(t)
+	require.Equal(t, []int64{seatHome}, p.servedBy(t, "7", sessionA, firstTurn+`,{"role":"assistant","content":"{"}`))
 }
 
 func TestTokenCountsFollowTheSameRule(t *testing.T) {
