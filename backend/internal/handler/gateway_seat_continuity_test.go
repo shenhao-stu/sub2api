@@ -66,7 +66,12 @@ func (s *seatSnapshot) GetSnapshot(context.Context, service.SchedulerBucket) ([]
 	out := make([]*service.Account, 0, len(s.accounts))
 	for _, account := range s.accounts {
 		projected := *account
-		projected.Extra = nil
+		projected.Extra = map[string]any{}
+		for _, key := range []string{service.AffinityTagsExtraKey, service.AffinityOwnSessionsExtraKey} {
+			if value, ok := account.Extra[key]; ok {
+				projected.Extra[key] = value
+			}
+		}
 		out = append(out, &projected)
 	}
 	return out, true, nil
@@ -77,9 +82,17 @@ func (s *seatSnapshot) GetSnapshot(context.Context, service.SchedulerBucket) ([]
 type seatBinding struct {
 	stickyRollbackTestCache
 	afterRead func()
+	owners    map[string]int64 // conversation owners, kept apart from the binding
+	ownersErr error
 }
 
 func (b *seatBinding) GetSessionAccountID(ctx context.Context, groupID int64, session string) (int64, error) {
+	if strings.HasPrefix(session, "owner:") {
+		if id, ok := b.owners[session]; ok || b.ownersErr != nil {
+			return id, b.ownersErr
+		}
+		return 0, service.ErrStickySessionNotFound
+	}
 	id, err := b.stickyRollbackTestCache.GetSessionAccountID(ctx, groupID, session)
 	if hook := b.afterRead; hook != nil {
 		b.afterRead = nil

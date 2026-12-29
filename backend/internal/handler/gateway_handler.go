@@ -329,6 +329,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		zap.String("session_hash", sessionHash),
 		zap.String("metadata_user_id_raw", parsedReq.MetadataUserID),
 	)
+	c.Request = c.Request.WithContext(h.gatewayService.WithConversationOwner(c.Request.Context(), apiKey.GroupID, parsedReq))
 
 	// 获取平台：优先使用强制平台（/antigravity 路由），其次使用 composite 解析出的目标平台，否则使用分组平台
 	platform := ""
@@ -1465,6 +1466,11 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			//   下次请求粘性账号恢复后仍可命中
 			// 写入只覆盖缺失的键与本请求在利润门下 failover 掉的账号（准入时本请求自己写过它），
 			// 转发期间别的请求改绑的值不动。
+			ownerCtx, cancelOwner := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
+			if err := h.gatewayService.RecordConversationOwner(ownerCtx, account); err != nil {
+				reqLog.Warn("gateway.record_conversation_owner_failed", zap.Int64("account_id", account.ID), zap.Error(err))
+			}
+			cancelOwner()
 			stickyGroupID := schedAPIKey.GroupID
 			failedOverAccountIDs := stickyGuard.ReplaceableAccountIDs(stickyGroupID, account.ID, nil)
 			if stickyGuard.ShouldRefreshOnSuccess(stickyGroupID, account.ID) {
@@ -2673,6 +2679,7 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 		APIKeyID:  apiKey.ID,
 	}
 	sessionHash := h.gatewayService.GenerateSessionHash(parsedReq)
+	c.Request = c.Request.WithContext(h.gatewayService.WithConversationOwner(c.Request.Context(), apiKey.GroupID, parsedReq))
 
 	// 选择支持该模型的账号。池请求（B1：generic CountTokens 最小池化）选中纯
 	// OpenAI 族账号时该账号不可计数：跳过（记入排除集重选）而不是对
