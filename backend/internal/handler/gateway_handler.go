@@ -744,8 +744,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	// permanently disqualifies this request from the additional admission retry.
 	waitAllowed := reqStream && currentAPIKey.GroupID != nil && platform == service.PlatformAnthropic && len(body) <= 16<<20 && h.quotaWait.matches(c.Request.Context())
 
+	seatRefusals := make(map[service.GatewayFailureReason]struct{})
 	for {
 		fs := NewFailoverState(h.maxAccountSwitches, hasBoundSession)
+		fs.seatRefusals = seatRefusals // one move per request, also across groups
 		var guardAccountID int64
 		var guardReset time.Time
 		fs.SetBoundAccountID(sessionBoundAccountID)
@@ -850,7 +852,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					return
 				default: // FailoverExhausted
 					if fs.LastFailoverErr != nil {
-						h.handleFailoverExhausted(c, fs.LastFailoverErr, platform, streamStarted)
+						h.handleFailoverExhausted(c, fs.exhaustedFailure(), platform, streamStarted)
 					} else if lastPolicyFailure.denied() {
 						streamAwareWrite := func(cc *gin.Context, status int, code, message string) {
 							h.handleStreamingAwareError(cc, status, code, message, streamStarted)
@@ -1058,7 +1060,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			// 等待路径保持既有 eager 绑定（无门时 helper 直接绑定）；调度器已
 			// 抢槽的直达路径无门时由选号内部绑定，这里只在门下补准入后绑定。
 			if selection.ProfitGateActive() || !selection.Acquired {
-				bound, err := h.gatewayService.BindStickySessionAfterProfitAdmissionStatus(admissionCtx, schedAPIKey.GroupID, sessionKey, account.ID)
+				bound, err := h.gatewayService.BindStickySessionAfterWait(admissionCtx, schedAPIKey.GroupID, sessionKey, selection)
 				if err != nil {
 					reqLog.Warn("gateway.bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 				} else {
@@ -1149,8 +1151,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			var delegatedResult *service.OpenAIForwardResult
 			delegated := false
 			requestCtx := c.Request.Context()
-			if fs.SwitchCount > 0 {
-				requestCtx = service.WithAccountSwitchCount(requestCtx, fs.SwitchCount, h.metadataBridgeEnabled())
+			if switches := fs.SwitchCount + len(fs.seatRefusals); switches > 0 {
+				requestCtx = service.WithAccountSwitchCount(requestCtx, switches, h.metadataBridgeEnabled())
 			}
 			// Decide once for this attempt, while authenticated transit identity is
 			// available. The usage worker later runs with a detached context.
@@ -1396,6 +1398,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					action := fs.handleMessagesFailover(c.Request.Context(), h.gatewayService, account, failoverErr)
 					switch action {
 					case FailoverContinue:
+						stickyGuard.MarkAccountFailed(schedAPIKey.GroupID, account)
 						if h.gatewayService.ShouldClearStickyAccount(account, schedReqModel) {
 							stickyGuard.MarkAccountCleared(schedAPIKey.GroupID, account.ID)
 						}
@@ -1404,7 +1407,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						delete(sessionSlotAccounts, account.ID)
 						continue
 					case FailoverExhausted:
-						h.handleFailoverExhausted(c, fs.LastFailoverErr, account.Platform, streamStarted)
+						h.handleFailoverExhausted(c, fs.exhaustedFailure(), account.Platform, streamStarted)
 						return
 					case FailoverCanceled:
 						failoverClientGone(c)
@@ -2294,6 +2297,9 @@ func (h *GatewayHandler) handleAccountSelectionPolicyError(c *gin.Context, err e
 }
 
 func (h *GatewayHandler) handleFailoverExhausted(c *gin.Context, failoverErr *service.UpstreamFailoverError, platform string, streamStarted bool) {
+	if service.WriteNativeSeatRefusal(c, failoverErr) {
+		return
+	}
 	if failoverErr.Reason == service.GeminiPaymentRequiredReason {
 		service.SetOpsUpstreamError(c, http.StatusPaymentRequired, service.GeminiPaymentRequiredMessage, "")
 		h.handleStreamingAwareError(c, http.StatusPaymentRequired, "billing_error", service.GeminiPaymentRequiredMessage, streamStarted)

@@ -212,7 +212,12 @@ type FailoverState struct {
 	agyWorkerFailures      map[int64]struct{}
 	agyQueueSpentMS        map[int64]int
 	selectionRetryPending  bool
-	verifiedQuotaFallback  bool
+	// seatRefusals holds the moves after a native relay proved that this request
+	// did not run there: one per reason, outside SwitchCount and MaxSwitches.
+	seatRefusals map[service.GatewayFailureReason]struct{}
+	// seatRefusal is the first such answer, while it still describes the request.
+	seatRefusal           *service.UpstreamFailoverError
+	verifiedQuotaFallback bool
 	// profitVetoCount 本次请求累计的利润否决次数，用于 maxProfitVetoAttempts 上限。
 	profitVetoCount int
 }
@@ -416,6 +421,14 @@ func (s *FailoverState) HandleFailoverError(
 	// 加入失败列表
 	s.FailedAccountIDs[accountID] = struct{}{}
 
+	if failoverErr.IsNativeSeatRefusal() {
+		return s.moveAfterSeatRefusal(ctx, accountID, failoverErr)
+	}
+	if failoverErr.StatusCode != http.StatusTooManyRequests && failoverErr.StatusCode != http.StatusServiceUnavailable {
+		// This attempt may have run: "nothing was done" is no longer true.
+		s.seatRefusal = nil
+	}
+
 	// 检查是否耗尽
 	if s.SwitchCount >= s.MaxSwitches {
 		return FailoverExhausted
@@ -440,6 +453,38 @@ func (s *FailoverState) HandleFailoverError(
 	}
 
 	return FailoverContinue
+}
+
+// moveAfterSeatRefusal lets a request leave one seat per reason. The
+// second seat with the same answer ends it: the client reads that answer.
+func (s *FailoverState) moveAfterSeatRefusal(ctx context.Context, accountID int64, failure *service.UpstreamFailoverError) FailoverAction {
+	if s.seatRefusal == nil {
+		s.seatRefusal = failure
+	}
+	if _, moved := s.seatRefusals[failure.Reason]; moved {
+		return FailoverExhausted
+	}
+	if s.seatRefusals == nil {
+		s.seatRefusals = make(map[service.GatewayFailureReason]struct{}, 1)
+	}
+	s.seatRefusals[failure.Reason] = struct{}{}
+	logger.FromContext(ctx).Warn("gateway.failover_switch_account",
+		zap.Int64("account_id", accountID),
+		zap.Int("upstream_status", failure.StatusCode),
+		zap.String("seat_refusal", string(failure.Reason)),
+		zap.Int("switch_count", s.SwitchCount),
+		zap.Int("max_switches", s.MaxSwitches),
+	)
+	return FailoverContinue
+}
+
+// exhaustedFailure is what the client reads when no account is left: the
+// refusal, if every later account turned the request away as well.
+func (s *FailoverState) exhaustedFailure() *service.UpstreamFailoverError {
+	if s.seatRefusal != nil {
+		return s.seatRefusal
+	}
+	return s.LastFailoverErr
 }
 
 // HandleSelectionExhausted 处理选号失败（所有候选账号都在排除列表中）时的退避重试决策。
