@@ -1443,6 +1443,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				// 避免上游已产生消耗的请求完全漏记（#5148）。failover 错误恒定 result=nil，
 				// 不会走到这里重复计费。
 				if result != nil {
+					// The client may carry this partial answer into its next turn.
+					h.recordConversationOwner(c, reqLog, account)
 					submitForwardUsage(result)
 					// 上游已接受并计量本次会话（流中断），会话槽保持既有语义
 					upstreamServedSession = true
@@ -1466,11 +1468,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			//   下次请求粘性账号恢复后仍可命中
 			// 写入只覆盖缺失的键与本请求在利润门下 failover 掉的账号（准入时本请求自己写过它），
 			// 转发期间别的请求改绑的值不动。
-			ownerCtx, cancelOwner := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
-			if err := h.gatewayService.RecordConversationOwner(ownerCtx, account); err != nil {
-				reqLog.Warn("gateway.record_conversation_owner_failed", zap.Int64("account_id", account.ID), zap.Error(err))
-			}
-			cancelOwner()
+			h.recordConversationOwner(c, reqLog, account)
 			stickyGroupID := schedAPIKey.GroupID
 			failedOverAccountIDs := stickyGuard.ReplaceableAccountIDs(stickyGroupID, account.ID, nil)
 			if stickyGuard.ShouldRefreshOnSuccess(stickyGroupID, account.ID) {
@@ -1491,6 +1489,16 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		if !retryWithFallback {
 			return
 		}
+	}
+}
+
+// recordConversationOwner notes that the account has put an answer, whole or cut
+// short, into this conversation.
+func (h *GatewayHandler) recordConversationOwner(c *gin.Context, reqLog *zap.Logger, account *service.Account) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
+	defer cancel()
+	if err := h.gatewayService.RecordConversationOwner(ctx, account); err != nil {
+		reqLog.Warn("gateway.record_conversation_owner_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 	}
 }
 

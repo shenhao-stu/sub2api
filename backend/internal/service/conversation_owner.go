@@ -88,10 +88,13 @@ func filterAccountsByConversation(ctx context.Context, accounts []Account) []Acc
 	return slices.DeleteFunc(slices.Clone(accounts), func(a Account) bool { return !a.acceptsConversation(ctx) })
 }
 
+// hasAssistantTurn reports whether an earlier turn was answered. A closing
+// assistant message is the caller's own prefill, not an answer.
 func hasAssistantTurn(messages []byte) bool {
-	found := false
+	found, answered := false, false
 	gjson.ParseBytes(messages).ForEach(func(_, message gjson.Result) bool {
-		found = message.Get("role").String() == "assistant"
+		found = answered
+		answered = answered || message.Get("role").String() == "assistant"
 		return !found
 	})
 	return found
