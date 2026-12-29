@@ -248,6 +248,14 @@ func (s *FailoverState) SetBoundAccountID(accountID int64) {
 	}
 }
 
+// bindConversation takes the place of the session's binding for a conversation
+// that went to its dedicated account: only that account can hold its cache, and
+// a new conversation has none anywhere.
+func (s *FailoverState) bindConversation(accountID int64, started bool) {
+	s.hasBoundSession, s.boundAccountID = started, 0
+	s.SetBoundAccountID(accountID)
+}
+
 // ForceCacheBillingFor 返回由 accountID 完成本次请求时是否强制缓存计费。
 // failover 后最终回到粘性会话原绑定账号时，该账号的上游 usage 已如实反映
 // 缓存命中，不再把 input_tokens 转为 cache_read 计费；其余情况沿用

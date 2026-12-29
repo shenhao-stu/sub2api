@@ -36,11 +36,15 @@ type seatSlots struct {
 	fakeConcurrencyCache
 	refuse   map[int64]int
 	waiting  map[int64]int
+	acquire  func(ctx context.Context, accountID int64) (bool, error) // decides instead of refuse
 	onRefuse func(accountID int64)
 	onGrant  func(accountID int64)
 }
 
-func (s *seatSlots) AcquireAccountSlot(_ context.Context, accountID int64, _ int, _ string) (bool, error) {
+func (s *seatSlots) AcquireAccountSlot(ctx context.Context, accountID int64, _ int, _ string) (bool, error) {
+	if s.acquire != nil {
+		return s.acquire(ctx, accountID)
+	}
 	if s.refuse[accountID] == 0 {
 		if s.onGrant != nil {
 			s.onGrant(accountID)
@@ -81,9 +85,10 @@ func (s *seatSnapshot) GetSnapshot(context.Context, service.SchedulerBucket) ([]
 // lookup at the start of a request.
 type seatBinding struct {
 	stickyRollbackTestCache
-	afterRead func()
-	owners    map[string]int64 // conversation owners, kept apart from the binding
-	ownersErr error
+	afterRead      func()
+	owners         map[string]int64 // conversation owners, kept apart from the binding
+	ownersErr      error
+	ownerWriteErrs int // writes of an owner that still fail
 }
 
 func (b *seatBinding) GetSessionAccountID(ctx context.Context, groupID int64, session string) (int64, error) {

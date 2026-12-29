@@ -4,6 +4,7 @@ package handler
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/http"
@@ -20,6 +21,10 @@ import (
 
 func (b *seatBinding) SetSessionAccountID(ctx context.Context, groupID int64, session string, account int64, ttl time.Duration) error {
 	if strings.HasPrefix(session, "owner:") {
+		if b.ownerWriteErrs > 0 {
+			b.ownerWriteErrs--
+			return errors.New("redis: i/o timeout")
+		}
 		b.owners[session] = account
 		return nil
 	}
@@ -137,12 +142,12 @@ func TestDedicatedAccountRefusesHistoryOfUnknownOrigin(t *testing.T) {
 
 func TestConversationThatOverflowedStaysShared(t *testing.T) {
 	p := newOwnSessionPool(t)
-	key := "owner:getoken:7:" + sessionA
-	// While the dedicated account answers, a parallel request of the session
+	key := ownerKey(sessionA, "hello")
+	// While the dedicated account answers, a parallel request of the conversation
 	// overflows and is answered by the shared one.
 	p.answer(seatHome, func() { p.cache.owners[key] = seatPeer }, seatReply{status: 200, body: seatOK})
 	require.Equal(t, []int64{seatHome}, p.servedBy(t, "7", sessionA, firstTurn))
-	require.Equal(t, seatPeer, p.cache.owners[key], "the late answer does not take the session back")
+	require.Equal(t, seatPeer, p.cache.owners[key], "the late answer does not take the conversation back")
 	require.Equal(t, []int64{seatPeer}, p.servedBy(t, "7", sessionA, nextTurn), "even while the binding still names it")
 }
 
@@ -190,4 +195,285 @@ func TestDedicatedAccountWithoutTheOptionIsUnchanged(t *testing.T) {
 	delete(p.accounts[0].Extra, service.AffinityOwnSessionsExtraKey)
 	p.cache.owners["owner:getoken:7:"+sessionA] = seatPeer
 	require.Equal(t, []int64{seatHome}, p.servedBy(t, "7", sessionA, nextTurn))
+}
+
+func ownerKey(session, opening string) string {
+	sum := sha256.Sum256([]byte(opening))
+	return fmt.Sprintf("owner:getoken:7:%s:%x", session, sum[:12])
+}
+
+const (
+	agentTurn = `{"role":"user","content":[{"type":"text","text":"<system-reminder>today</system-reminder>"},{"type":"text","text":"look at the tests"}]}`
+	agentNext = `{"role":"user","content":[{"type":"text","text":"<system-reminder>tomorrow</system-reminder>"},{"type":"text","text":"look at the tests","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":"ok"},{"role":"user","content":"and now"}`
+)
+
+// sharedSession is a session whose main conversation a shared account answers.
+func sharedSession(t *testing.T) *seatPool {
+	t.Helper()
+	p := newOwnSessionPool(t)
+	p.accounts[0].Schedulable = false
+	require.Equal(t, []int64{seatPeer}, p.servedBy(t, "7", sessionA, firstTurn))
+	p.accounts[0].Schedulable = true
+	require.Equal(t, seatPeer, p.cache.accountID)
+	return p
+}
+
+func TestNewConversationOfASharedSessionStartsOnTheDedicatedAccount(t *testing.T) {
+	p := sharedSession(t)
+	require.Equal(t, []int64{seatHome}, p.servedBy(t, "7", sessionA, agentTurn), "a sub-agent begins")
+	require.Equal(t, []int64{seatHome}, p.servedBy(t, "7", sessionA, agentNext), "and goes on, whatever reminder precedes it")
+	require.Equal(t, seatPeer, p.cache.accountID, "the binding of the shared conversations is untouched")
+	require.Equal(t, []int64{seatPeer}, p.servedBy(t, "7", sessionA, nextTurn), "the main conversation stays where it was")
+	require.Equal(t, seatPeer, p.cache.owners["owner:getoken:7:"+sessionA], "the session still counts as mixed")
+	require.Equal(t, []int64{seatPeer}, p.servedBy(t, "7", sessionA, strings.Replace(nextTurn, "hello", "hello again", 1)), "history without a record of its own")
+}
+
+func TestOneOverflowDoesNotTakeTheSessionAway(t *testing.T) {
+	p := newOwnSessionPool(t)
+	require.Equal(t, []int64{seatHome}, p.servedBy(t, "7", sessionA, firstTurn))
+	p.slots.refuse[seatHome], p.slots.waiting = 1, map[int64]int{seatHome: 99}
+	p.slots.onRefuse = func(int64) { p.slots.refuse[seatHome] = 1 }
+	require.Equal(t, []int64{seatPeer}, p.servedBy(t, "7", sessionA, agentTurn), "a sub-agent finds the account full")
+	p.slots.refuse[seatHome], p.slots.waiting, p.slots.onRefuse = 0, nil, nil
+	require.Equal(t, []int64{seatPeer}, p.servedBy(t, "7", sessionA, agentNext), "its history is the shared account's")
+	require.Equal(t, []int64{seatHome}, p.servedBy(t, "7", sessionA, nextTurn), "the main conversation never left")
+}
+
+func TestOpeningIsWhatTheUserSaid(t *testing.T) {
+	inline := func(day, words string) string {
+		return fmt.Sprintf(`{"role":"user","content":"<system-reminder>%s</system-reminder>%s"}`, day, words)
+	}
+	image := func(day string) string {
+		return fmt.Sprintf(`{"role":"user","content":[{"type":"text","text":"<system-reminder>%s</system-reminder>"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]}`, day)
+	}
+	const more = `,{"role":"assistant","content":"hi"},{"role":"user","content":"go on"}`
+	for name, openings := range map[string][3]string{
+		"reminder in the same text": {inline("today", "hello"), inline("tomorrow", "hello"), inline("today", "hello")},
+		"spaces":                    {inline("a", "hello"), inline("a", `hello\n`), inline("a", "hello")},
+		"no words":                  {image("a"), image("b"), image("a")},
+	} {
+		p := newOwnSessionPool(t)
+		require.Equal(t, []int64{seatHome}, p.servedBy(t, "7", sessionA, openings[0]), name)
+		require.Equal(t, []int64{seatHome}, p.servedBy(t, "7", sessionA, openings[1]+more), name)
+		p.accounts[0].Schedulable = false
+		require.Equal(t, []int64{seatPeer}, p.servedBy(t, "7", sessionA, openings[1]+more), name)
+		p.accounts[0].Schedulable = true
+		p.cache.accountID = 0
+		require.Equal(t, []int64{seatPeer}, p.servedBy(t, "7", sessionA, openings[2]+more), name)
+	}
+}
+
+// A helper request answered by the dedicated account says nothing about the
+// history another conversation of that session brings along.
+func TestHelperDoesNotVouchForTheSession(t *testing.T) {
+	p := newOwnSessionPool(t)
+	require.Equal(t, []int64{seatHome}, p.servedBy(t, "7", sessionA, agentTurn))
+	require.Equal(t, []int64{seatPeer}, p.servedBy(t, "7", sessionA, nextTurn))
+}
+
+// full refuses every slot of the dedicated account; the queue has room.
+func (p *seatPool) full() {
+	p.slots.refuse[seatHome] = 1
+	p.slots.onRefuse = func(id int64) { p.slots.refuse[id] = 1 }
+}
+
+func TestNewConversationDoesNotQueueForTheDedicatedAccount(t *testing.T) {
+	p := sharedSession(t)
+	p.full()
+	began := time.Now()
+	require.Equal(t, []int64{seatPeer}, p.servedBy(t, "7", sessionA, agentTurn))
+	require.Less(t, time.Since(began), time.Second)
+	require.Equal(t, seatPeer, p.cache.accountID)
+}
+
+func TestNewConversationDoesNotQueueInItsOwnSessionEither(t *testing.T) {
+	p := newOwnSessionPool(t)
+	require.Equal(t, []int64{seatHome}, p.servedBy(t, "7", sessionA, firstTurn))
+	require.Equal(t, seatHome, p.cache.accountID)
+	p.full()
+	began := time.Now()
+	require.Equal(t, []int64{seatPeer}, p.servedBy(t, "7", sessionA, agentTurn))
+	require.Less(t, time.Since(began), time.Second)
+}
+
+func TestBusyDedicatedAccountYieldsInsteadOfFailing(t *testing.T) {
+	p := newOwnSessionPool(t)
+	require.Equal(t, []int64{seatHome}, p.servedBy(t, "7", sessionA, firstTurn))
+	p.handler.cfg.Gateway.Scheduling.StickySessionWaitTimeout = 200 * time.Millisecond
+	p.full()
+	require.Equal(t, []int64{seatPeer}, p.servedBy(t, "7", sessionA, nextTurn), "no slot in time")
+	p.slots.refuse[seatHome], p.slots.onRefuse = 0, nil
+	require.Equal(t, []int64{seatPeer}, p.servedBy(t, "7", sessionA, nextTurn), "the shared account has answered in it")
+}
+
+func TestOwnConversationWaitsForItsPlace(t *testing.T) {
+	p := newOwnSessionPool(t)
+	require.Equal(t, []int64{seatHome}, p.servedBy(t, "7", sessionA, firstTurn))
+	p.slots.refuse[seatHome], p.slots.waiting = 2, map[int64]int{seatHome: 4} // more than other accounts queue
+	require.Equal(t, []int64{seatHome}, p.servedBy(t, "7", sessionA, nextTurn))
+}
+
+func TestWaitingConversationLeavesTheSharedBinding(t *testing.T) {
+	p := sharedSession(t)
+	require.Equal(t, []int64{seatHome}, p.servedBy(t, "7", sessionA, agentTurn))
+	p.slots.refuse[seatHome] = 2
+	require.Equal(t, []int64{seatHome}, p.servedBy(t, "7", sessionA, agentNext))
+	require.Equal(t, seatPeer, p.cache.accountID)
+}
+
+// The client may interrupt an answer and send the next turn, with half of it,
+// while the gateway still reads the rest.
+func TestConversationIsClaimedBeforeItIsSent(t *testing.T) {
+	p := newOwnSessionPool(t)
+	require.Equal(t, []int64{seatHome}, p.servedBy(t, "7", sessionA, firstTurn))
+	p.accounts[0].Schedulable = false
+	answer, atDispatch := p.upstream.responses[seatPeer], int64(0)
+	p.upstream.responses[seatPeer] = func() *http.Response {
+		atDispatch = p.cache.owners[ownerKey(sessionA, "hello")]
+		return answer()
+	}
+	require.Equal(t, []int64{seatPeer}, p.servedBy(t, "7", sessionA, nextTurn))
+	require.Equal(t, seatPeer, atDispatch)
+}
+
+func TestFailedClaimIsRepeatedAfterTheAnswer(t *testing.T) {
+	p := newOwnSessionPool(t)
+	require.Equal(t, []int64{seatHome}, p.servedBy(t, "7", sessionA, firstTurn))
+	p.accounts[0].Schedulable = false
+	p.cache.ownerWriteErrs = 1
+	require.Equal(t, []int64{seatPeer}, p.servedBy(t, "7", sessionA, nextTurn))
+	p.accounts[0].Schedulable = true
+	require.Equal(t, []int64{seatPeer}, p.servedBy(t, "7", sessionA, nextTurn))
+}
+
+// opensAfter keeps the dedicated account full for a while.
+func (p *seatPool) opensAfter(wait time.Duration) {
+	until := time.Now().Add(wait)
+	p.slots.acquire = func(_ context.Context, id int64) (bool, error) { return id != seatHome || time.Now().After(until), nil }
+}
+
+func TestBusyDedicatedAccountIsStillThereWhenNobodyElseIs(t *testing.T) {
+	for name, messages := range map[string]string{"own": nextTurn, "new": agentTurn} {
+		p := newOwnSessionPool(t)
+		require.Equal(t, []int64{seatHome}, p.servedBy(t, "7", sessionA, firstTurn))
+		p.accounts[1].Schedulable = false
+		p.handler.quotaWait = newQuotaAdmissionWait("*") // must not wait for the others instead
+		p.handler.cfg.Gateway.Scheduling.StickySessionWaitTimeout = 300 * time.Millisecond
+		p.opensAfter(400 * time.Millisecond)
+		rec := p.turnWith(t, "/v1/messages", "7", sessionA, messages, "")
+		require.Equal(t, http.StatusOK, rec.Code, name)
+		require.Equal(t, []int64{seatHome}, p.upstream.seen, name)
+	}
+}
+
+func newOwnSessionPool3(t *testing.T) *seatPool {
+	t.Helper()
+	p := newSeatPool(t, 0, seatHome, seatPeer, seatThird)
+	p.cache.owners = map[string]int64{}
+	p.accounts[0].Extra[service.AffinityTagsExtraKey] = []any{"getoken:7"}
+	p.accounts[0].Extra[service.AffinityOwnSessionsExtraKey] = true
+	for _, id := range []int64{seatHome, seatPeer, seatThird} {
+		p.answer(id, nil, seatReply{status: 200, body: seatOK})
+	}
+	return p
+}
+
+// sharedSession3 is sharedSession with a third account the scheduler would now
+// rather use than the one the session is bound to.
+func sharedSession3(t *testing.T) *seatPool {
+	t.Helper()
+	p := newOwnSessionPool3(t)
+	p.accounts[0].Schedulable = false
+	require.Equal(t, []int64{seatPeer}, p.servedBy(t, "7", sessionA, firstTurn))
+	p.accounts[0].Schedulable = true
+	p.accounts[1].Priority, p.accounts[2].Priority = 5, 1
+	return p
+}
+
+func TestYieldingConversationFindsTheFreeAccount(t *testing.T) {
+	p := sharedSession3(t)
+	require.Equal(t, []int64{seatHome}, p.servedBy(t, "7", sessionA, agentTurn))
+	p.handler.cfg.Gateway.Scheduling.StickySessionWaitTimeout = 200 * time.Millisecond
+	p.slots.acquire = func(_ context.Context, id int64) (bool, error) { return id == seatThird, nil }
+	require.Equal(t, []int64{seatThird}, p.servedBy(t, "7", sessionA, agentNext))
+}
+
+func TestFullQueueStillYieldsWhenAPlaceOpens(t *testing.T) {
+	p := newOwnSessionPool(t)
+	require.Equal(t, []int64{seatHome}, p.servedBy(t, "7", sessionA, firstTurn))
+	scheduling := &p.handler.cfg.Gateway.Scheduling
+	scheduling.FallbackWaitTimeout, scheduling.FallbackMaxWaiting = 200*time.Millisecond, 100
+	p.slots.waiting = map[int64]int{seatHome: 5}
+	asked := 0
+	p.slots.acquire = func(_ context.Context, id int64) (bool, error) {
+		if id == seatPeer {
+			asked++
+		}
+		return id == seatPeer && asked > 1, nil
+	}
+	require.Equal(t, []int64{seatPeer}, p.servedBy(t, "7", sessionA, nextTurn))
+}
+
+func TestDeadlineInsideTheSlotCallYieldsToo(t *testing.T) {
+	p := newOwnSessionPool(t)
+	require.Equal(t, []int64{seatHome}, p.servedBy(t, "7", sessionA, firstTurn))
+	p.handler.cfg.Gateway.Scheduling.StickySessionWaitTimeout = 200 * time.Millisecond
+	asked := 0
+	p.slots.acquire = func(ctx context.Context, id int64) (bool, error) {
+		if id != seatHome {
+			return true, nil
+		}
+		if asked++; asked < 3 {
+			return false, nil
+		}
+		<-ctx.Done()
+		return false, ctx.Err()
+	}
+	require.Equal(t, []int64{seatPeer}, p.servedBy(t, "7", sessionA, nextTurn))
+}
+
+func TestDedicatedAccountNeverMovesTheSharedBinding(t *testing.T) {
+	t.Run("a place opens a moment later", func(t *testing.T) {
+		p := sharedSession3(t)
+		p.slots.waiting = map[int64]int{seatPeer: 3}
+		looked := false
+		p.slots.acquire = func(_ context.Context, id int64) (bool, error) {
+			again := looked
+			looked = looked || id == seatHome
+			return id == seatHome && again || id == seatThird, nil
+		}
+		require.Equal(t, []int64{seatHome}, p.servedBy(t, "7", sessionA, agentTurn))
+		p.slots.acquire, p.slots.waiting = nil, nil
+		require.Equal(t, []int64{seatPeer}, p.servedBy(t, "7", sessionA, nextTurn))
+	})
+	t.Run("it does not carry the model", func(t *testing.T) {
+		p := sharedSession3(t)
+		p.accounts[0].Credentials["model_mapping"] = map[string]any{"claude-sonnet-4-5": "claude-sonnet-4-5"}
+		p.accounts[1].Extra, p.accounts[2].Extra = map[string]any{}, map[string]any{}
+		require.Equal(t, []int64{seatPeer}, p.servedBy(t, "7", sessionA, agentTurn))
+		require.Equal(t, []int64{seatPeer}, p.servedBy(t, "7", sessionA, nextTurn))
+	})
+}
+
+// A move away from the account that holds the cache is charged as cached input.
+// A new conversation has no cache, whatever its session is bound to.
+func TestSwitchDiscountFollowsTheConversation(t *testing.T) {
+	for name, tc := range map[string]struct {
+		before, messages string
+		input, cached    int
+	}{
+		"own": {agentTurn, agentNext, 0, 7},
+		"new": {"", agentTurn, 7, 0},
+	} {
+		p := sharedSession3(t)
+		if tc.before != "" {
+			require.Equal(t, []int64{seatHome}, p.servedBy(t, "7", sessionA, tc.before), name)
+		}
+		p.accounts[1].Schedulable = false
+		p.answer(seatHome, nil, seatReply{status: 502, body: seatLinkError})
+		require.Equal(t, []int64{seatHome, seatThird}, p.servedBy(t, "7", sessionA, tc.messages), name)
+		rows := p.usage.snapshot()
+		last := rows[len(rows)-1]
+		require.Equal(t, []int{tc.input, tc.cached}, []int{last.InputTokens, last.CacheReadTokens}, name)
+	}
 }
