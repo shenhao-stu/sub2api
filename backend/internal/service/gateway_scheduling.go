@@ -1126,7 +1126,7 @@ func (s *GatewayService) listSchedulableAccounts(ctx context.Context, groupID *i
 	if err != nil {
 		return accounts, useMixed, err
 	}
-	visible := filterAccountsByAffinityVisibility(ctx, accounts)
+	visible := filterAccountsByConversation(ctx, filterAccountsByAffinityVisibility(ctx, accounts))
 	if len(visible) != len(accounts) {
 		slog.Debug("account_scheduling_affinity_filtered",
 			"group_id", derefGroupID(groupID),
@@ -1792,7 +1792,7 @@ func (s *GatewayService) getSchedulableAccount(ctx context.Context, accountID in
 	if err != nil || account == nil {
 		return account, err
 	}
-	if s.isAccountBlockedBySchedulingThreshold(ctx, account) {
+	if s.isAccountBlockedBySchedulingThreshold(ctx, account) || !account.acceptsConversation(ctx) {
 		return nil, nil
 	}
 	// Sticky / non-list selection must honor free soft-gate (same as listSchedulableAccounts).

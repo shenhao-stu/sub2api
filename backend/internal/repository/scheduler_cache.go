@@ -1430,6 +1430,7 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
 		service.OpenAIResponsesAllTurnsModelsKey,
 		service.AffinityTagsExtraKey,
 		service.AffinityWaitBeforeSharedExtraKey,
+		service.AffinityOwnSessionsExtraKey,
 		service.BusyStickyFallbackTagsExtraKey,
 		"window_cost_limit",
 		"window_cost_sticky_reserve",

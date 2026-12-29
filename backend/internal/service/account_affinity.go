@@ -23,6 +23,9 @@ const (
 	// AffinityWaitBeforeSharedExtraKey keeps new selections on eligible dedicated
 	// accounts while busy. Existing sticky sessions and eligibility gates still apply.
 	AffinityWaitBeforeSharedExtraKey = "affinity_wait_before_shared"
+	// AffinityOwnSessionsExtraKey limits a dedicated account to conversations it
+	// starts or answered last. History written by another account goes elsewhere.
+	AffinityOwnSessionsExtraKey = "affinity_own_sessions"
 	// BusyStickyFallbackTagsExtraKey opts trusted tenants into ready-peer selection on a saturated shared account.
 	BusyStickyFallbackTagsExtraKey = "busy_sticky_fallback_tags"
 	// AccountAffinityHeader 可信调用方传递用户标识的请求头。
