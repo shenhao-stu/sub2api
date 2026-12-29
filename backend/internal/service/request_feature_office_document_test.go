@@ -191,6 +191,8 @@ func officeProtocolGroups() (carries, plain []officeDetectGroup) {
 			{"after text ending in a backslash", officeGeminiBody(`{"text":"C:\\tmp\\"}`, `{"inlineData":{"mimeType":"application/msword","data":"0M8R4A=="}}`)},
 			{"count tokens wrapper", `{"generateContentRequest":{"model":"models/gemini-2.5-pro","contents":[{"parts":[{"inlineData":{"mimeType":"application/msword","data":"0M8R4A=="}}]}]}}`},
 			{"request wrapper", `{"model":"gemini-2.5-pro","request":{"contents":[{"parts":[{"inlineData":{"mimeType":"application/msword","data":"0M8R4A=="}}]}]}}`},
+			// 查询串里每个参数的值都看：从链接上分不出返回的是文档还是它的衍生物。
+			{"fileUri names the document in a pdf export", officeGeminiBody(`{"fileData":{"fileUri":"https://files.example/export.pdf?source=a.docx"}}`)},
 		}},
 		{"chat", []officeDetectCase{
 			{"file data url", officeChatBody(`{"type":"file","file":{"filename":"report.bin","file_data":"data:` + officeTestDocx + `;base64,UEsDBA=="}}`)},
@@ -201,6 +203,8 @@ func officeProtocolGroups() (carries, plain []officeDetectGroup) {
 			{"image_url string data url", officeChatBody(`{"type":"image_url","image_url":"data:application/msword;base64,0M8R4A=="}`)},
 			{"image_url link suffix", officeChatBody(`{"type":"image_url","image_url":{"url":"https://files.example/a.docx"}}`)},
 			{"single part object", `{"messages":[{"role":"user","content":{"type":"file","file":{"filename":"a.docx","file_data":"UEsDBA=="}}}]}`},
+			// 同上：查询串的参数值里有文件名。
+			{"image link", officeChatBody(`{"type":"image_url","image_url":{"url":"https://files.example/docx/cover.png?from=a.docx&v=2"}}`)},
 		}},
 		{"responses", []officeDetectCase{
 			{"input_file filename", officeResponsesBody(`{"type":"input_file","filename":"Q4 报表.XLSX","file_data":"UEsDBA=="}`)},
@@ -221,13 +225,14 @@ func officeProtocolGroups() (carries, plain []officeDetectGroup) {
 			{"tool_result document", officeMessagesBody(`{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"done"},{"type":"document","source":{"type":"base64","media_type":"` + officeTestDocx + `","data":"UEsDBA=="}}]}`)},
 			{"content document image", officeMessagesBody(`{"type":"document","source":{"type":"content","content":[{"type":"text","text":"p1"},{"type":"image","source":{"type":"base64","media_type":"application/vnd.ms-powerpoint","data":"0M8R4A=="}}]}}`)},
 			{"later turn", `{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"text","text":"hello"}]},{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/rtf","data":"e1xydGY="}}]}]}`},
+			// document 块的 title 是文件名。类型写的是 PDF、名字是 .docx 的，按名字算。
+			{"pdf document titled like a file", officeMessagesBody(`{"type":"document","title":"a.docx","context":"converted from a.docx","source":{"type":"base64","media_type":"application/pdf","data":"JVBERg=="}}`)},
 		}},
 	}
 	plain = []officeDetectGroup{
 		{"gemini", []officeDetectCase{
 			{"pdf inlineData", officeGeminiBody(`{"inlineData":{"mimeType":"application/pdf","data":"JVBERg==","displayName":"notes.docx.pdf"}}`)},
 			{"pdf fileData", officeGeminiBody(`{"fileData":{"mimeType":"application/pdf","fileUri":"https://files.example/v1/files/abc"}}`)},
-			{"fileUri names the document in a pdf export", officeGeminiBody(`{"fileData":{"fileUri":"https://files.example/export.pdf?source=a.docx"}}`)},
 			{"octet-stream without a name", officeGeminiBody(`{"inlineData":{"mimeType":"application/octet-stream","data":"UEsDBA=="}}`)},
 			{"image and text", officeGeminiBody(`{"inlineData":{"mimeType":"image/png","data":"iVBORw=="}}`, `{"text":"把它存成 a.docx，类型 application/msword"}`)},
 			{"code execution", officeGeminiBody(`{"executableCode":{"language":"PYTHON","code":"open('a.docx')"}}`, `{"codeExecutionResult":{"outcome":"OUTCOME_OK","output":"a.docx"}}`)},
@@ -239,7 +244,6 @@ func officeProtocolGroups() (carries, plain []officeDetectGroup) {
 			{"pdf file", officeChatBody(`{"type":"file","file":{"filename":"a.pdf","file_data":"data:application/pdf;base64,JVBERg=="}}`)},
 			{"file by id only", officeChatBody(`{"type":"file","file":{"file_id":"file-abc"}}`)},
 			{"png image_url", officeChatBody(`{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw==","detail":"high"}}`)},
-			{"image link", officeChatBody(`{"type":"image_url","image_url":{"url":"https://files.example/docx/cover.png?from=a.docx&v=2"}}`)},
 			{"audio", officeChatBody(`{"type":"input_audio","input_audio":{"data":"UklGRg==","format":"wav"}}`)},
 			{"speaker name looks like a file", `{"messages":[{"role":"user","name":"report.docx","content":[{"type":"text","text":"hi"}]}]}`},
 			{"tool call arguments", `{"messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"write_file","arguments":"{\"filename\":\"out.docx\"}"}}]},{"role":"tool","tool_call_id":"c1","content":"{\"filename\":\"out.docx\",\"mimeType\":\"application/msword\"}"}]}`},
@@ -256,7 +260,6 @@ func officeProtocolGroups() (carries, plain []officeDetectGroup) {
 		}},
 		{"messages", []officeDetectCase{
 			{"pdf document", officeMessagesBody(`{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERg=="}}`)},
-			{"pdf document titled like a file", officeMessagesBody(`{"type":"document","title":"a.docx","context":"converted from a.docx","source":{"type":"base64","media_type":"application/pdf","data":"JVBERg=="}}`)},
 			{"png image", officeMessagesBody(`{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw=="}}`)},
 			{"file upload by id", officeMessagesBody(`{"type":"container_upload","file_id":"file_011"}`)},
 			{"search result", officeMessagesBody(`{"type":"search_result","source":"https://files.example/a.docx","title":"a.docx","content":[{"type":"text","text":"..."}]}`)},
@@ -272,14 +275,17 @@ func officeProtocolGroups() (carries, plain []officeDetectGroup) {
 // 所有字符串（键和值）逐字符写成 \uXXXX。
 func TestDetectRequestFeatures_OfficeDocumentIgnoresEncoding(t *testing.T) {
 	carries, plain := officeProtocolGroups()
+	keyCarries, keyPlain := officeKeyCaseGroups()
 	for _, set := range []struct {
 		want   bool
 		groups []officeDetectGroup
 	}{
 		{true, officeMissedGroups()},
 		{true, carries},
+		{true, keyCarries},
 		{false, officeMistakenGroups()},
 		{false, plain},
+		{false, keyPlain},
 	} {
 		for _, group := range set.groups {
 			for _, tc := range group.cases {
@@ -435,6 +441,27 @@ func officeMediaTypeCases() (office, other []string) {
 		"application/mspowerpoint",
 		"application/x-mspowerpoint",
 		"application/x-vnd.oasis.opendocument.spreadsheet",
+		// 其他流传的写法。text/richtext 登记的是另一种格式（.rtx），但常被拿来标 RTF。
+		"application/x-rtf",
+		"text/richtext",
+		"application/excel",
+		"application/x-excel",
+		"application/doc",
+		// 类型探测库对分不出具体是哪一种的 Office 文档给的类型。
+		"application/vnd.ms-office",
+		"application/x-tika-msoffice",
+		"application/x-tika-ooxml",
+		"application/x-ole-storage",
+		// WPS Office 的一族。
+		"application/wps-office.docx",
+		"application/wps-office.xlsx",
+		"application/wps-office.pptx",
+		"application/wps-office.doc",
+		"application/wps-office.wps",
+		"application/wps-office.et",
+		"application/wps-office.dps",
+		"Application/WPS-Office.XLS",
+		"application/x-ole-storage; charset=binary",
 		// 大小写、参数与两侧空白不影响判定。
 		"APPLICATION/VND.MS-EXCEL.SHEET.MACROENABLED.12",
 		"application/msword; charset=binary",
@@ -448,7 +475,6 @@ func officeMediaTypeCases() (office, other []string) {
 		"application/octet-stream",
 		"application/zip",
 		"text/plain",
-		"text/richtext", // .rtx，另一种格式
 		"text/csv",
 		"image/png",
 		"application/rtf+xml",
@@ -463,6 +489,23 @@ func officeMediaTypeCases() (office, other []string) {
 		"application/msword is a media type",
 		"x-application/msword",
 		"application/ msword",
+		// 新加的类型只认整个相等，或一族的前缀后面还有子类型。
+		"application/wps-office",
+		"application/wps-office.",
+		"application/wps-officex.docx",
+		"application/x-wps-office.docx",
+		"application/wps-office.docx/x",
+		"application/vnd.ms-office.",
+		"application/vnd.ms-officex",
+		"application/x-tika-msoffice-embedded",
+		"application/x-tika",
+		"application/x-ole",
+		"application/x-rtfd",
+		"text/richtext+xml",
+		"text/x-richtext",
+		"application/excelx",
+		"application/docs",
+		"text/doc",
 	}
 	return office, other
 }
@@ -499,12 +542,20 @@ func officeFileNameCases() (office, other []string) {
 		"a.odt", "a.ods", "a.odp", "a.ott", "a.ots", "a.otp",
 		"a.rtf",
 		"Q4 报表.XLSX", `C:\\Users\\me\\Desktop\\plan.Pptx`, "dir/sub/a.tar.docx", ` a.docx\t`,
+		"a.xla", "a.xlam", "a.ppam", "a.sldx", "a.sldm",
+		"a.fodt", "a.fods", "a.fodp",
+		"a.wps", "a.et", "a.dps", "预算.ET", "A.Wps",
+		// 结尾的点和空格、两头的引号不算文件名的一部分。
+		"a.docx.", "a.docx...", "a.docx. ", "a.docx . .", ` a.xlsx.\t`, `a.docx.\u00a0`,
+		`\"a.docx\"`, "'a.docx'", `\"a.docx`, `a.docx\"`, ` \"a.docx\". `, `'\"a.pptx.\"'`, `\"dir/a b.rtf\" `,
 	}
 	other = []string{
 		"", "docx", "a.pdf", "a.docx.pdf", "a.docxx", "a.txt", "a.csv", "a.md", "a.zip",
 		"a.dot", // 也是 Graphviz 的扩展名
 		"a.pot", // 也是 gettext 模板的扩展名
-		"a.docx/", "a.docx.", "a.docx (1)", "a.",
+		"a.docx/", "a.docx (1)", "a.",
+		"a.xl", "a.xlax", "a.sld", "a.fodg", "a.fod", "a.etc", "a.e", "a.wpsx", "a.dp", "et", ".", "...", `\"\"`, "'.'",
+		"a.dot.", `\"a.pot\"`, `\"a.pdf\"`, "a.docx.pdf.", `a.docx\".pdf`, "a.docx.'pdf'", `a.docx\\`, "a.docx,", "a.docx;", "a.docx:",
 	}
 	return office, other
 }
@@ -661,5 +712,21 @@ func officeLargeBodyCases(size int) []officeLargeBodyCase {
 		{"large skipped array of numbers", func() string {
 			return `{"metadata":{"embedding":[` + fill("0.125,") + `0]},"contents":[{"role":"user","parts":[` + docPart + `]}]}`
 		}, true},
+		// 下面几种请求体里的每个字符串都要做内容嗅探，其中压缩包还要解开头一段看第一个条目。
+		{"many zip attachments, none a document", func() string {
+			jar := officeStdBase64(officePayloadFixtureNamed("jar").content)
+			return `{"contents":[{"role":"user","parts":[` + fill(`{"inlineData":{"mimeType":"application/zip","data":"`+jar+`"}},`) + `{"text":"解压看看"}]}]}`
+		}, false},
+		{"many zip attachments, document last", func() string {
+			jar := strings.ReplaceAll("data:application/zip;base64,"+officeStdBase64(officePayloadFixtureNamed("jar").content), "/", `\/`)
+			docx := officeStdBase64(officePayloadFixtureNamed("xlsx written by openpyxl").content)
+			return `{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[` + fill(`{"type":"resource","resource":{"blob":"`+jar+`"}},`) + `{"type":"resource","resource":{"blob":"` + docx + `"}}]}]}]}`
+		}, true},
+		{"many short strings that pass the first check", func() string {
+			return `{"messages":[{"role":"user","content":[` + fill(`{"type":"text","text":"explain the \"data\" in Use case 0\n"},`) + `{"type":"text","text":"done"}]}]}`
+		}, false},
+		{"skipped strings beyond the depth limit", func() string {
+			return `{"input":[` + strings.Repeat(`{"content":[`, 40) + fill(`{"type":"input_text","text":"e1xy is not a document, 0M8R neither"},`) + `{"type":"input_text","text":"done"}` + strings.Repeat(`]}`, 40) + `]}`
+		}, false},
 	}
 }

@@ -4,16 +4,21 @@ package service
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
 	"regexp"
+	"strconv"
 	"strings"
+	"unicode"
 )
 
 // 参照实现：用 encoding/json 把请求体整个解出来，再按 requestBodyCarriesOfficeDocument 的
-// 结构规则判断。它慢、要分配，只在测试里用来和顺着读的扫描器对照。类型表与扩展名表在这里
-// 另写了一份，不引用被测代码里的表。
+// 规则判断：附件位置上的类型、文件名和链接，加上任何位置的字符串值开头的内容嗅探。它慢、
+// 要分配，只在测试里用来和顺着读的扫描器对照。类型表、扩展名表和文件开头的判断在这里另写
+// 了一份，Base64 用 encoding/base64 解，不引用被测代码里的实现。
 
 // officeRefString 是解出来的一个字符串，带着它在请求体里两个引号之间的原文。
 type officeRefString struct {
@@ -93,6 +98,8 @@ const (
 	officeRefPart
 	officeRefAttachment
 	officeRefFunctionResponse
+	officeRefPrompt
+	officeRefPromptVariables
 )
 
 // officeReference 按规则走一遍解出来的树。扫描器对键名、类型、文件名和链接各自只读开头
@@ -105,6 +112,8 @@ type officeReference struct {
 // officeReferenceVerdict 返回参照实现的结论。comparable 为 false 表示请求体不是合法 JSON，
 // 或者结论取决于扫描器的长度上限。
 func officeReferenceVerdict(body []byte) (carries, comparable bool) {
+	// encoding/json 不接受 BOM；扫描器跳过请求体最前面的一个。
+	body = bytes.TrimPrefix(body, []byte("\uFEFF"))
 	if !json.Valid(body) {
 		return false, false
 	}
@@ -114,8 +123,124 @@ func officeReferenceVerdict(body []byte) (carries, comparable bool) {
 	}
 	var reference officeReference
 	object, ok := root.(officeRefObject)
-	carries = ok && reference.object(object, 0, officeRefRoot)
-	return carries, !reference.beyondLimits
+	if !ok {
+		return false, true
+	}
+	structure := reference.object(object, 0, officeRefRoot)
+	payload := reference.payloadAnywhere(object)
+	return structure || payload, !reference.beyondLimits
+}
+
+// payloadAnywhere 报告树里有没有哪个字符串值的开头是 Office 文档的 Base64。键不看；位置、
+// 嵌套多深都不管。
+func (r *officeReference) payloadAnywhere(value any) bool {
+	found := false
+	switch value := value.(type) {
+	case officeRefString:
+		return r.payload(value)
+	case []any:
+		for _, element := range value {
+			found = r.payloadAnywhere(element) || found
+		}
+	case officeRefObject:
+		for _, member := range value {
+			found = r.payloadAnywhere(member.value) || found
+		}
+	}
+	return found
+}
+
+// payload 判断一个字符串值。扫描器只读原文开头的 requestFeatureMaxPayloadHeadBytes 字节：
+// 一个字节的内容最多要 6 个字节的原文（\uXXXX），所以解出来的前 sure 个字节它一定读到了。
+// 整个值算 Office 文档、只看这前 sure 个字节却认不出来时，结论取决于那个上限，不拿来对照。
+func (r *officeReference) payload(text officeRefString) bool {
+	whole := officeRefIsPayload(text.value)
+	const sure = (requestFeatureMaxPayloadHeadBytes - 12) / 6
+	if whole && len(text.raw) > requestFeatureMaxPayloadHeadBytes && !officeRefIsPayload(text.value[:min(len(text.value), sure)]) {
+		r.beyondLimits = true
+	}
+	return whole
+}
+
+// officeRefIsPayload 判断一个解出来的字符串开头是不是 Office 文档的 Base64：前面可以有空白，
+// 可以有 data URL 的头（第一个逗号之前的部分，写的什么类型都不看）。
+func officeRefIsPayload(value string) bool {
+	value = strings.TrimLeft(value, " \t\r\n")
+	if len(value) >= len("data:") && officeRefLower(value[:len("data:")]) == "data:" {
+		_, data, found := strings.Cut(value, ",")
+		if !found {
+			return false
+		}
+		value = data
+	}
+	content := officeRefBase64Start(value)
+	switch {
+	case bytes.HasPrefix(content, []byte("\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1")):
+		return true // OLE 复合文件
+	case bytes.HasPrefix(content, []byte(`{\rtf`)):
+		return true
+	case bytes.HasPrefix(content, []byte("PK\x03\x04")):
+		return officeRefIsOfficeZip(content)
+	}
+	return false
+}
+
+// officeRefBase64Start 用 encoding/base64 解出 value 开头那段 Base64 的前 512 个字节。空白
+// 去掉，URL 安全的字符换成标准的，碰到别的字符（含等号）就算 Base64 到头了。
+func officeRefBase64Start(value string) []byte {
+	const limit = 512
+	var text strings.Builder
+scan:
+	for i := 0; i < len(value) && text.Len() < limit*4/3+8; i++ {
+		switch c := value[i]; {
+		case c == ' ', c == '\t', c == '\r', c == '\n':
+		case c == '-':
+			text.WriteByte('+')
+		case c == '_':
+			text.WriteByte('/')
+		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '+', c == '/':
+			text.WriteByte(c)
+		default:
+			break scan
+		}
+	}
+	encoded := text.String()
+	if len(encoded)%4 == 1 {
+		// 落单的一个字符凑不出一个字节。
+		encoded = encoded[:len(encoded)-1]
+	}
+	content, err := base64.RawStdEncoding.DecodeString(encoded)
+	if err != nil {
+		panic(err)
+	}
+	return content[:min(len(content), limit)]
+}
+
+// officeRefIsOfficeZip 看 ZIP 第一个本地文件头里的条目：OOXML 的包，或 OpenDocument 的
+// mimetype。content 可能只是文件的开头一段。
+func officeRefIsOfficeZip(content []byte) bool {
+	const header = 30
+	if len(content) < header {
+		return false
+	}
+	nameLength := int(binary.LittleEndian.Uint16(content[26:28]))
+	extraLength := int(binary.LittleEndian.Uint16(content[28:30]))
+	rest := content[header:]
+	complete := len(rest) >= nameLength
+	name := string(rest[:min(len(rest), nameLength)])
+	lower := officeRefLower(name)
+	if complete && lower == "[content_types].xml" {
+		return true
+	}
+	for _, directory := range []string{"_rels/", "docprops/", "word/", "xl/", "ppt/", "customxml/"} {
+		if strings.HasPrefix(lower, directory) {
+			return true
+		}
+	}
+	if complete && name == "mimetype" && len(rest) >= nameLength+extraLength {
+		return bytes.HasPrefix(rest[nameLength+extraLength:], []byte("application/vnd.oasis.opendocument"))
+	}
+	return false
 }
 
 func (r *officeReference) list(value any, depth int, node officeRefNode) bool {
@@ -140,28 +265,42 @@ func (r *officeReference) object(object officeRefObject, depth int, node officeR
 	for _, member := range object {
 		text, isText := member.value.(officeRefString)
 		_, isObject := member.value.(officeRefObject)
+		// 键名不分 ASCII 字母的大小写，这里统一成小写再比。
+		key := officeRefLower(member.key)
 		found := false
 		switch node {
 		case officeRefRoot:
-			switch member.key {
-			case "contents", "messages", "input", "content", "systemInstruction", "system_instruction":
+			switch key {
+			case "contents", "messages", "input", "content", "systeminstruction", "system_instruction":
 				found = r.list(member.value, depth, officeRefPart)
-			case "request", "requests", "generateContentRequest", "generate_content_request":
+			case "request", "requests", "generatecontentrequest", "generate_content_request":
 				found = r.list(member.value, depth, officeRefRoot)
+			case "prompt":
+				// Responses 的提示词模板。它是对象时才有 variables。
+				found = isObject && r.list(member.value, depth, officeRefPrompt)
 			}
 
 		case officeRefFunctionResponse:
-			if member.key == "parts" {
+			if key == "parts" {
 				found = r.list(member.value, depth, officeRefPart)
 			}
 
+		case officeRefPrompt:
+			if key == "variables" {
+				found = isObject && r.list(member.value, depth, officeRefPromptVariables)
+			}
+
+		case officeRefPromptVariables:
+			// 变量叫什么都行，值是一个内容块。
+			found = r.list(member.value, depth, officeRefPart)
+
 		case officeRefPart:
-			switch member.key {
+			switch key {
 			case "parts", "content", "output":
 				found = r.list(member.value, depth, officeRefPart)
-			case "functionResponse", "function_response":
+			case "functionresponse", "function_response":
 				found = isObject && r.list(member.value, depth, officeRefFunctionResponse)
-			case "inlineData", "inline_data", "fileData", "file", "input_file", "source":
+			case "inlinedata", "inline_data", "filedata", "file", "input_file", "source":
 				if isObject {
 					attachment = true
 					found = r.list(member.value, depth, officeRefAttachment)
@@ -186,23 +325,23 @@ func (r *officeReference) object(object officeRefObject, depth int, node officeR
 				if isText && (text.value == "file" || text.value == "input_file" || text.value == "document") {
 					attachment = true
 				}
-			case "mimeType", "mime_type", "media_type":
+			case "mimetype", "mime_type", "media_type":
 				found = isText && r.mediaType(text)
-			case "filename", "file_name", "displayName", "display_name":
+			case "filename", "file_name", "displayname", "display_name":
 				found = isText && r.fileName(text)
-			case "name":
+			case "name", "title":
 				if isText && r.fileName(text) {
 					named = true
 				}
 			}
 
 		case officeRefAttachment:
-			switch member.key {
-			case "mimeType", "mime_type", "media_type":
+			switch key {
+			case "mimetype", "mime_type", "media_type", "format":
 				found = isText && r.mediaType(text)
-			case "filename", "file_name", "displayName", "display_name", "name":
+			case "filename", "file_name", "displayname", "display_name", "name":
 				found = isText && r.fileName(text)
-			case "url", "file_url", "fileUri", "file_uri":
+			case "url", "file_url", "fileuri", "file_uri":
 				found = isText && r.link(text)
 			case "data", "file_data":
 				if isText && r.dataURL(text) {
@@ -236,6 +375,9 @@ var (
 		"application/x-msword": true, "application/vnd.ms-word": true, "application/msword-template": true,
 		"application/msexcel": true, "application/x-msexcel": true,
 		"application/powerpoint": true, "application/mspowerpoint": true, "application/x-mspowerpoint": true,
+		"application/x-rtf": true, "text/richtext": true, "application/excel": true, "application/x-excel": true,
+		"application/doc": true, "application/vnd.ms-office": true, "application/x-tika-msoffice": true,
+		"application/x-tika-ooxml": true, "application/x-ole-storage": true,
 	}
 	officeRefMediaTypeFamilies = []string{
 		"application/vnd.openxmlformats-officedocument.",
@@ -244,6 +386,7 @@ var (
 		"application/vnd.ms-excel.",
 		"application/vnd.ms-powerpoint.",
 		"application/vnd.ms-word.",
+		"application/wps-office.",
 	}
 	officeRefSubtypeRest = regexp.MustCompile(`^[a-z0-9.+_-]+$`)
 	officeRefExtensions  = map[string]bool{
@@ -252,7 +395,12 @@ var (
 		".ppt": true, ".pptx": true, ".pptm": true, ".pps": true, ".ppsx": true, ".ppsm": true, ".potx": true, ".potm": true,
 		".odt": true, ".ods": true, ".odp": true, ".ott": true, ".ots": true, ".otp": true,
 		".rtf": true,
+		".xla": true, ".xlam": true, ".ppam": true, ".sldx": true, ".sldm": true,
+		".fodt": true, ".fods": true, ".fodp": true, ".wps": true, ".et": true, ".dps": true,
 	}
+	officeRefPercentEscape = regexp.MustCompile(`%[0-9A-Fa-f]{2}`)
+	// 链接开头的 scheme://authority 或 //authority，前面可以有空白。authority 到下一个斜杠为止。
+	officeRefAuthority = regexp.MustCompile(`^[ \t\r\n]*(?:[A-Za-z][A-Za-z0-9+.-]*:)?//[^/]*`)
 )
 
 // officeRefLower 只把 ASCII 字母变成小写：MIME 和扩展名里不分大小写的只有它们。
@@ -299,10 +447,37 @@ func officeRefDataURLType(value string) (mediaType string, ok bool) {
 	return value[:end], true
 }
 
+// officeRefIsFileName 报告 name 的扩展名是否在表里。两头的空白和引号、结尾的点不算名字的
+// 一部分。
 func officeRefIsFileName(name string) bool {
-	name = strings.TrimSpace(name)
+	padding := func(r rune) bool { return unicode.IsSpace(r) || r == '"' || r == '\'' }
+	name = strings.TrimLeftFunc(name, padding)
+	name = strings.TrimRightFunc(name, func(r rune) bool { return padding(r) || r == '.' })
 	dot := strings.LastIndex(name, ".")
 	return dot >= 0 && officeRefExtensions[officeRefLower(name[dot:])]
+}
+
+// officeRefPercentDecode 把 %XX 换成对应的字节，写得不对的 % 原样留着。
+func officeRefPercentDecode(text string) string {
+	return officeRefPercentEscape.ReplaceAllStringFunc(text, func(escape string) string {
+		value, _ := strconv.ParseUint(escape[1:], 16, 8)
+		return string([]byte{byte(value)})
+	})
+}
+
+// officeRefHasAuthority 报告链接是不是以主机名开头的（https://host、//host）。
+func officeRefHasAuthority(link string) bool {
+	return officeRefAuthority.MatchString(link)
+}
+
+// officeRefLinkName 取链接路径里的文件名：主机名不是路径，先去掉；结尾的斜杠不算，最后一段
+// 分号之前的部分，解掉百分号编码。path 是链接里 ? 和 # 之前的部分。
+func officeRefLinkName(path string) string {
+	path = strings.TrimPrefix(path, officeRefAuthority.FindString(path))
+	path = strings.TrimRight(path, "/")
+	segment := path[strings.LastIndex(path, "/")+1:]
+	segment, _, _ = strings.Cut(segment, ";")
+	return officeRefPercentDecode(segment)
 }
 
 func (r *officeReference) mediaType(text officeRefString) bool {
@@ -350,11 +525,34 @@ func (r *officeReference) link(text officeRefString) bool {
 	if len(text.raw) > requestFeatureMaxNameBytes {
 		r.beyondLimits = true
 	}
-	value, _, _ = strings.Cut(value, "#")
-	path, _, hasQuery := strings.Cut(value, "?")
-	segment := path[strings.LastIndex(path, "/")+1:]
-	if strings.Contains(segment, ".") {
-		return officeRefIsFileName(segment)
+	return officeRefIsLink(value, 0)
+}
+
+// officeRefIsLink 报告一个链接里有没有 Office 的文件名。片段不看。文件名在路径的最后一段
+// 里，或者在查询串某个参数的值里：值本身可以是文件名（它不是以主机名开头的链接时，问号之前
+// 的部分），也可以是另一个链接，最多套三层。
+func officeRefIsLink(link string, depth int) bool {
+	link, _, _ = strings.Cut(link, "#")
+	path, query, _ := strings.Cut(link, "?")
+	if officeRefIsFileName(officeRefLinkName(path)) {
+		return true
 	}
-	return hasQuery && officeRefIsFileName(value)
+	if depth >= 3 {
+		return false
+	}
+	for _, parameter := range strings.FieldsFunc(query, func(r rune) bool { return r == '&' || r == ';' }) {
+		if _, assigned, ok := strings.Cut(parameter, "="); ok {
+			parameter = assigned
+		}
+		parameter = officeRefPercentDecode(strings.ReplaceAll(parameter, "+", " "))
+		if !officeRefHasAuthority(parameter) {
+			if name, _, _ := strings.Cut(parameter, "?"); officeRefIsFileName(name) {
+				return true
+			}
+		}
+		if officeRefIsLink(parameter, depth+1) {
+			return true
+		}
+	}
+	return false
 }
