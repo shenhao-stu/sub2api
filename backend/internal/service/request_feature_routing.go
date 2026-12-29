@@ -5,6 +5,7 @@ import (
 	"context"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -221,8 +222,9 @@ const (
 	requestFeatureShortTextBytes = 64
 	// 链接查询串里参数的值可以又是一个链接，最多往里看这么多层。
 	requestFeatureMaxLinkDepth = 3
-	// 整个请求体的链接里最多细看这么多个可能带扩展名的参数，见 requestFeatureOfficeLink。
-	requestFeatureMaxLinkParameters = 1 << 14
+	// 整个请求体的链接里最多细看这么多个可能带扩展名的参数，长的按长度折算成几个，见
+	// requestFeatureLinkParameterCost 和 requestFeatureOfficeLink。
+	requestFeatureMaxLinkParameters = 1 << 16
 	// 内容嗅探对每个字符串只读开头这么多字节的原文：开头的空白、data URL 的头和 Base64 都算
 	// 在里面。Base64 最多解出 requestFeatureMaxPayloadBytes 字节，够放 ZIP 的第一个本地文件头
 	// （30 字节）、条目的名字和 mimetype 条目的内容。
@@ -1083,14 +1085,26 @@ func requestFeatureOfficeFileName(name []byte) bool {
 	return false
 }
 
+// requestFeatureTrimFileName 去掉名字两头的空白和引号、结尾的点，不管它们怎么交替。两头各走
+// 一遍：名字最长 4 KiB，一层一层地剥、每层从头再来，填满引号和空格的请求体会慢十几倍。
 func requestFeatureTrimFileName(name []byte) []byte {
-	for {
-		trimmed := bytes.TrimRight(bytes.TrimLeft(bytes.TrimSpace(name), `"'`), `"'.`)
-		if len(trimmed) == len(name) {
-			return trimmed
-		}
-		name = trimmed
+	for len(name) > 0 && requestFeatureNamePadding(name[0]) {
+		name = name[1:]
 	}
+	for len(name) > 0 && (name[len(name)-1] == '.' || requestFeatureNamePadding(name[len(name)-1])) {
+		name = name[:len(name)-1]
+	}
+	if len(name) == 0 || name[0] < utf8.RuneSelf && name[len(name)-1] < utf8.RuneSelf {
+		return name
+	}
+	// 头或尾是 ASCII 以外的字符，可能是全角空格之类。
+	padding := func(r rune) bool { return r == '"' || r == '\'' || unicode.IsSpace(r) }
+	name = bytes.TrimLeftFunc(name, padding)
+	return bytes.TrimRightFunc(name, func(r rune) bool { return r == '.' || padding(r) })
+}
+
+func requestFeatureNamePadding(c byte) bool {
+	return c == ' ' || c == '"' || c == '\'' || c >= '\t' && c <= '\r'
 }
 
 // officeURL 判断一个附件链接是否指向 Office 文档：它是 Office 类型的
@@ -1120,7 +1134,8 @@ func (s *requestFeatureScanner) officeURL(raw []byte) bool {
 // complete 为 false 表示 value 只是链接的开头（超过了解码上限）：还没写完的那一段不看，
 // 它后面可能还有别的扩展名。depth 是这个链接套在几层查询串里。
 //
-// budget 是还能细看多少个参数，整个请求体共用一份，套着的链接也从里面扣。用完就不再看，按
+// budget 是还能细看多少个参数，整个请求体共用一份，套着的链接也从里面扣，长的参数一个顶几个
+// （见 requestFeatureLinkParameterCost）。用完就不再看，按
 // "拿不准时算有"处理。正常的请求体用不完；没有这个上限，塞满短参数的请求体每 MiB 要花几十
 // 毫秒。
 func requestFeatureOfficeLink(value []byte, complete bool, depth int, budget *int) bool {
@@ -1147,7 +1162,8 @@ func requestFeatureOfficeLink(value []byte, complete bool, depth int, budget *in
 			if equals := bytes.IndexByte(parameter, '='); equals >= 0 {
 				parameter = parameter[equals+1:]
 			}
-			if *budget--; *budget < 0 || requestFeatureOfficeLinkParameter(parameter, depth, budget) {
+			*budget -= requestFeatureLinkParameterCost(parameter)
+			if *budget < 0 || requestFeatureOfficeLinkParameter(parameter, depth, budget) {
 				return true
 			}
 		}
@@ -1156,6 +1172,12 @@ func requestFeatureOfficeLink(value []byte, complete bool, depth int, budget *in
 		}
 		query = query[end+1:]
 	}
+}
+
+// requestFeatureLinkParameterCost 返回细看一个参数算几个：每满 64 字节多算一个。解码和去空白都要
+// 把参数走几遍，只按个数算的话，填满 4 KiB 长参数的请求体仍然每 MiB 要花十几毫秒。
+func requestFeatureLinkParameterCost(parameter []byte) int {
+	return 1 + len(parameter)/requestFeatureShortTextBytes
 }
 
 // requestFeatureLinkParameterEnd 返回查询串里第一个参数的长度。dotted 报告参数里有没有点号，

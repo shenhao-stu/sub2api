@@ -86,7 +86,7 @@ func requestFeatureBenchBodies() []requestFeatureBenchBody {
 		{"links of short percent parameters", func(size int) string {
 			return linksOf(size, "%41&")
 		}},
-		// 这三种用完了 requestFeatureMaxLinkParameters，认成有。
+		// 名字里写着 over the limit 的用完了 requestFeatureMaxLinkParameters，认成有。
 		{"links of short dotted parameters (over the limit)", func(size int) string {
 			return linksOf(size, "%2Ea&")
 		}},
@@ -95,6 +95,19 @@ func requestFeatureBenchBodies() []requestFeatureBenchBody {
 		}},
 		{"links of 65 byte parameters (over the limit)", func(size int) string {
 			return linksOf(size, strings.Repeat("a", 63)+".+&")
+		}},
+		// 名字两头要去掉的空白和引号交替出现，每去掉一层都要重新看一遍的写法在这里最慢。
+		{"links of parameters padded with spaces and quotes (over the limit)", func(size int) string {
+			return linksOf(size, "a="+strings.Repeat("+'", 2020)+"a%3Bb.x&")
+		}},
+		{"links padded with spaces and quotes three levels deep (over the limit)", func(size int) string {
+			return linksOf(size, "a=%2Fb%3Fa%3D%252Fb%253Fa%253D"+strings.Repeat("+'", 1990)+"a%25253Bb.x&")
+		}},
+		{"file names padded with spaces and quotes", func(size int) string {
+			name := strings.Repeat(" '", 2020) + "a.x"
+			return `{"model":"gpt-5","messages":[{"role":"user","content":[` + repeat(size, func(int) string {
+				return `{"type":"file","file":{"filename":"` + name + `"}}`
+			}) + `]}]}`
 		}},
 		{"skipped tool declarations", func(size int) string {
 			return `{"tools":[{"functionDeclarations":[` + repeat(size, func(n int) string {
