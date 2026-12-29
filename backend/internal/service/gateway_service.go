@@ -612,6 +612,7 @@ type AccountWaitPlan struct {
 	MaxConcurrency int
 	Timeout        time.Duration
 	MaxWaiting     int
+	Yields         bool // no slot in time: choose another account instead of failing
 }
 
 type AccountSelectionResult struct {

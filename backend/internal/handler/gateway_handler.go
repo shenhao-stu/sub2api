@@ -751,6 +751,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		fs.seatRefusals = seatRefusals // one move per request, also across groups
 		var guardAccountID int64
 		var guardReset time.Time
+		var busyIDs []int64 // the dedicated account this request stopped waiting for, and others found full since
 		fs.SetBoundAccountID(sessionBoundAccountID)
 		var lastPolicyFailure compositePoolAttemptPolicyFailure
 		retryWithFallback := false
@@ -781,6 +782,22 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				}
 			}
 			selection, err := h.gatewayService.SelectAccountWithLoadAwareness(selectCtx, schedAPIKey.GroupID, sessionKey, schedReqModel, fs.FailedAccountIDs, parsedReq.MetadataUserID, subject.UserID)
+			if len(busyIDs) > 0 && err == nil && !selection.Acquired {
+				h.gatewayService.ReleaseAccountSession(context.Background(), selection.Account, sessionKey)
+				busyIDs = append(busyIDs, selection.Account.ID)
+				fs.FailedAccountIDs[selection.Account.ID] = struct{}{}
+				continue
+			}
+			if len(busyIDs) > 0 && errors.Is(err, service.ErrNoAvailableAccounts) {
+				// Nobody else is free either: back into the queue, now to stay.
+				for _, id := range busyIDs {
+					delete(fs.FailedAccountIDs, id)
+				}
+				busyIDs = nil
+				c.Request = c.Request.WithContext(service.WithoutYielding(c.Request.Context()))
+				selectionCtx = c.Request.Context()
+				continue
+			}
 			if err != nil {
 				if failoverClientGone(c) {
 					reqLog.Info("gateway.account_select_aborted_client_disconnected", zap.Error(err))
@@ -866,6 +883,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				}
 			}
 			account := selection.Account
+			if account.OwnSessionsOnly() {
+				fs.bindConversation(account.ID, service.ConversationStarted(c.Request.Context()))
+			}
 			stickyGuard.RecordSelection(schedAPIKey.GroupID, selection)
 			prevQuotaPlatform := service.QuotaPlatform(c.Request.Context(), currentAPIKey)
 			var switchedGroup bool
@@ -996,6 +1016,13 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "No available accounts", streamStarted)
 					return
 				}
+				// A conversation does not fail because its dedicated account is busy.
+				yield := func(reason string) {
+					reqLog.Info("gateway.dedicated_account_yielded", zap.Int64("account_id", account.ID), zap.String("reason", reason))
+					h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionKey)
+					fs.FailedAccountIDs[account.ID] = struct{}{}
+					busyIDs = append(busyIDs, account.ID)
+				}
 				accountWaitCounted := false
 				canWait, err := h.concurrencyHelper.IncrementAccountWaitCount(c.Request.Context(), account.ID, selection.WaitPlan.MaxWaiting)
 				if err != nil {
@@ -1005,6 +1032,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						zap.Int64("account_id", account.ID),
 						zap.Int("max_waiting", selection.WaitPlan.MaxWaiting),
 					)
+					if selection.WaitPlan.Yields {
+						yield("queue_full")
+						continue
+					}
 					h.handleStreamingAwareErrorWithCode(c, http.StatusTooManyRequests, "rate_limit_error", gatewayQueueFullCode, "Too many pending requests, please retry later", streamStarted)
 					return
 				}
@@ -1029,6 +1060,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				if err != nil {
 					reqLog.Warn("gateway.account_slot_acquire_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 					releaseWait()
+					if selection.WaitPlan.Yields && accountWaitTimedOut(c, err) {
+						yield("timeout")
+						continue
+					}
 					h.handleConcurrencyError(c, err, "account", streamStarted)
 					return
 				}
@@ -1173,6 +1208,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				}
 				return
 			}
+			h.recordConversationOwner(c, reqLog, account, h.gatewayService.ClaimConversation)
 			canCrossFamilyDispatch := compositeOrPoolDispatchActive(isPoolRequest, schedAPIKey)
 			// 记录 Forward 前已写入字节数，Forward 后若增加则说明 SSE 内容已发，禁止 failover
 			writerSizeBeforeForward := service.AnthropicKeepaliveAdjustedWrittenSize(c)
@@ -1444,7 +1480,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				// 不会走到这里重复计费。
 				if result != nil {
 					// The client may carry this partial answer into its next turn.
-					h.recordConversationOwner(c, reqLog, account)
+					h.recordConversationOwner(c, reqLog, account, h.gatewayService.RecordConversationOwner)
 					submitForwardUsage(result)
 					// 上游已接受并计量本次会话（流中断），会话槽保持既有语义
 					upstreamServedSession = true
@@ -1468,7 +1504,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			//   下次请求粘性账号恢复后仍可命中
 			// 写入只覆盖缺失的键与本请求在利润门下 failover 掉的账号（准入时本请求自己写过它），
 			// 转发期间别的请求改绑的值不动。
-			h.recordConversationOwner(c, reqLog, account)
+			h.recordConversationOwner(c, reqLog, account, h.gatewayService.RecordConversationOwner)
 			stickyGroupID := schedAPIKey.GroupID
 			failedOverAccountIDs := stickyGuard.ReplaceableAccountIDs(stickyGroupID, account.ID, nil)
 			if stickyGuard.ShouldRefreshOnSuccess(stickyGroupID, account.ID) {
@@ -1492,14 +1528,24 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	}
 }
 
-// recordConversationOwner notes that the account has put an answer, whole or cut
-// short, into this conversation.
-func (h *GatewayHandler) recordConversationOwner(c *gin.Context, reqLog *zap.Logger, account *service.Account) {
+// recordConversationOwner notes whose answer this conversation gets: before the
+// request is sent, and again once the account has answered.
+func (h *GatewayHandler) recordConversationOwner(c *gin.Context, reqLog *zap.Logger, account *service.Account, record func(context.Context, *service.Account) error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
 	defer cancel()
-	if err := h.gatewayService.RecordConversationOwner(ctx, account); err != nil {
+	if err := record(ctx, account); err != nil {
 		reqLog.Warn("gateway.record_conversation_owner_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 	}
+}
+
+// accountWaitTimedOut reports whether the wait for a slot ended because its time
+// was up, not because the request is over.
+func accountWaitTimedOut(c *gin.Context, err error) bool {
+	var busy *ConcurrencyError
+	if errors.As(err, &busy) {
+		return busy.IsTimeout
+	}
+	return errors.Is(err, context.DeadlineExceeded) && c.Request.Context().Err() == nil
 }
 
 // Models lists visible models, or retrieves the exact list entry for a model path parameter.

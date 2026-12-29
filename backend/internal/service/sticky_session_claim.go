@@ -26,6 +26,9 @@ func (s *GatewayService) claimStickySession(ctx context.Context, groupID *int64,
 // bindSelectedAccount records the account a selection acquired a slot on, before
 // the request is sent. See claimStickySession for what a relay account may take.
 func (s *GatewayService) bindSelectedAccount(ctx context.Context, groupID *int64, sessionHash string, selection *AccountSelectionResult) {
+	if selection.Account.ownSessionsOnly() {
+		return // see BindStickySessionAfterWait
+	}
 	if !gatewayProfitControlGateActive(ctx) && selection.Account.IsAnthropicAPIKeyPassthroughEnabled() {
 		if wrote, err := s.claimStickySession(ctx, groupID, sessionHash, selection.Account.ID, selection.stickyReplaceable); err == nil && wrote {
 			markStickySelectionBound(ctx)
@@ -47,6 +50,9 @@ func (s *GatewayService) BindStickySessionAfterWait(ctx context.Context, groupID
 		return false, nil
 	}
 	account := selection.Account
+	if account.ownSessionsOnly() {
+		return false, nil // the record of the conversation leads back here; the binding is for the others
+	}
 	if gatewayProfitControlGateActive(ctx) || !account.IsAnthropicAPIKeyPassthroughEnabled() {
 		return s.BindStickySessionAfterProfitAdmissionStatus(ctx, groupID, sessionHash, account.ID)
 	}

@@ -326,11 +326,42 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 
 	// A queue remains available when no eligible peer can acquire a real slot.
 	var deferredSticky *Account
+	wait := func(account *Account, timeout time.Duration, maxWaiting int) (*AccountSelectionResult, error) {
+		plan := &AccountWaitPlan{AccountID: account.ID, MaxConcurrency: account.Concurrency, Timeout: timeout, MaxWaiting: maxWaiting}
+		if account.ownSessionsOnly() {
+			plan.MaxWaiting = max(maxWaiting, account.Concurrency)
+			if yieldsToOthers(ctx) {
+				plan.Timeout, plan.Yields = min(timeout, ownConversationWait), true
+			}
+		}
+		return s.newSelectionResult(ctx, groupID, account, false, nil, plan)
+	}
 	stickyWait := func(account *Account) (*AccountSelectionResult, error) {
-		return s.newSelectionResult(ctx, groupID, account, false, nil, &AccountWaitPlan{
-			AccountID: account.ID, MaxConcurrency: account.Concurrency,
-			Timeout: cfg.StickySessionWaitTimeout, MaxWaiting: cfg.StickySessionMaxWaiting,
-		})
+		return wait(account, cfg.StickySessionWaitTimeout, cfg.StickySessionMaxWaiting)
+	}
+
+	// A conversation its dedicated account may take goes there first, whatever
+	// shared account the rest of the session is bound to. When the account is
+	// full, a new conversation prefers any other free one, and one the account
+	// has answered before queues for a while.
+	if home := dedicatedAccount(accounts); home != nil && len(routingAccountIDs) == 0 && !isExcluded(home.ID) &&
+		s.dedicatedAccountServes(ctx, home, platform, useMixed, requestedModel) && !isChannelRestricted(home) {
+		result, err := s.tryAcquireAccountSlot(ctx, home.ID, home.Concurrency)
+		if err == nil && result.Acquired {
+			if s.checkAndRegisterSession(ctx, home, sessionHash) {
+				return s.newSelectionResult(ctx, groupID, home, true, result.ReleaseFunc, nil)
+			}
+			result.ReleaseFunc()
+		} else if waiting, waitErr := s.concurrencyService.GetAccountWaitingCount(ctx, home.ID); waitErr == nil &&
+			waiting < max(cfg.StickySessionMaxWaiting, home.Concurrency) && s.checkAndRegisterSession(ctx, home, sessionHash) {
+			if ConversationStarted(ctx) || !yieldsToOthers(ctx) {
+				return stickyWait(home)
+			}
+			deferredSticky = home
+		}
+		if stickyAccountID == home.ID {
+			stickyAccountID = 0
+		}
 	}
 
 	// ============ Layer 1: 模型路由优先选择（优先级高于粘性会话） ============
@@ -877,12 +908,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 		if !s.checkAndRegisterSession(ctx, acc, sessionHash) {
 			continue // 会话限制已满，尝试下一个账号
 		}
-		return s.newSelectionResult(ctx, groupID, acc, false, nil, &AccountWaitPlan{
-			AccountID:      acc.ID,
-			MaxConcurrency: acc.Concurrency,
-			Timeout:        cfg.FallbackWaitTimeout,
-			MaxWaiting:     cfg.FallbackMaxWaiting,
-		})
+		return wait(acc, cfg.FallbackWaitTimeout, cfg.FallbackMaxWaiting)
 	}
 	return nil, ErrNoAvailableAccounts
 }
