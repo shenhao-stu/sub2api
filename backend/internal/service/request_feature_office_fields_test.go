@@ -503,6 +503,8 @@ func TestRequestFeatureTrimFileName(t *testing.T) {
 		`"'a.docx'".`:         "a.docx",
 		` " ' a.docx . " ' `:  "a.docx",
 		"a.docx\u00a0.\u3000": "a.docx",
+		" '\u3000\" a.docx":   "a.docx",
+		"a.docx\". \u3000.'":  "a.docx",
 		`a "b".docx`:          `a "b".docx`,
 		".docx":               ".docx",
 		"..docx":              "..docx",
@@ -602,8 +604,9 @@ func TestRequestFeatureLinkPath(t *testing.T) {
 // 整个请求体的链接里可能带扩展名的参数超过 requestFeatureMaxLinkParameters 个时不再逐个看，
 // 直接算有；不可能带扩展名的参数不占数。
 func TestDetectRequestFeatures_OfficeLinkParameterLimit(t *testing.T) {
-	const limit, perLink = requestFeatureMaxLinkParameters, 128
+	const limit = requestFeatureMaxLinkParameters
 	detect := func(parameter string, count int, last string) bool {
+		perLink := min(128, 3840/len(parameter))
 		part := func(query string) string {
 			return `{"type":"image_url","image_url":{"url":"https://files.example/i.png?` + query + `"}}`
 		}
@@ -621,6 +624,11 @@ func TestDetectRequestFeatures_OfficeLinkParameterLimit(t *testing.T) {
 	// 套着的链接里的参数一样占数：每个外层参数里有两个。
 	require.False(t, detect("u=/x?v=1.5%26v=1.5&", limit/3, ""))
 	require.True(t, detect("u=/x?v=1.5%26v=1.5&", limit/3+1, ""))
+	// 长的参数一个顶几个：64 个字节以内算一个，每满 64 个再多算一个。
+	long := func(value int) string { return "v=" + strings.Repeat("a", value-2) + ".b&" }
+	require.False(t, detect(long(63), limit, ""))
+	require.False(t, detect(long(64), limit/2, ""))
+	require.True(t, detect(long(64), limit/2+1, ""))
 }
 
 // 链接只解码开头的 requestFeatureMaxNameBytes 字节。落在这一段里的路径和写完了的参数照常看，

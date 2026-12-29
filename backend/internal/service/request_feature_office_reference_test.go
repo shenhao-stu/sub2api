@@ -540,10 +540,10 @@ func (r *officeReference) link(text officeRefString) bool {
 	return officeRefIsLink(value, 0)
 }
 
-// officeRefParameters 返回一个链接连同套着的链接最多有多少个参数：数参数的分隔符，写成百分号
-// 编码的（套几层都行）也算。
+// officeRefParameters 返回一个链接连同套着的链接最多算多少个参数：数参数的分隔符，写成百分号
+// 编码的（套几层都行）也算；再加上按长度折算的，链接里的每个字节在每一层最多算一次。
 func officeRefParameters(link string) int {
-	return 3 + len(officeRefSeparator.FindAllString(link, -1))
+	return 3 + len(officeRefSeparator.FindAllString(link, -1)) + 4*(len(link)/64+1)
 }
 
 // officeRefIsLink 报告一个链接里有没有 Office 的文件名。片段不看。文件名在路径的最后一段
