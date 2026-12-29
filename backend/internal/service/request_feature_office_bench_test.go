@@ -37,6 +37,14 @@ func requestFeatureBenchBodies() []requestFeatureBenchBody {
 	// Base64 写成的 PNG 以 iVBOR 开头。
 	png := "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
 
+	// 每个链接 4 KiB，查询串由同一个很短的参数重复而成。
+	linksOf := func(size int, parameter string) string {
+		link := "https://h/i.png?" + strings.Repeat(parameter, 4060/len(parameter))
+		return `{"model":"gpt-5","messages":[{"role":"user","content":[` + repeat(size, func(int) string {
+			return `{"type":"image_url","image_url":{"url":"` + link + `"}}`
+		}) + `]}]}`
+	}
+
 	return []requestFeatureBenchBody{
 		{"short text parts", func(size int) string {
 			return `{"model":"gpt-5","messages":[` + repeat(size, func(n int) string {
@@ -72,6 +80,22 @@ func requestFeatureBenchBodies() []requestFeatureBenchBody {
 				return `{"type":"image_url","image_url":{"url":"` + escaped + `"}}`
 			}) + `]}]}`
 		}},
+		{"links of short plus parameters", func(size int) string {
+			return linksOf(size, "+&")
+		}},
+		{"links of short percent parameters", func(size int) string {
+			return linksOf(size, "%41&")
+		}},
+		// 这三种用完了 requestFeatureMaxLinkParameters，认成有。
+		{"links of short dotted parameters (over the limit)", func(size int) string {
+			return linksOf(size, "%2Ea&")
+		}},
+		{"links of short slashed parameters (over the limit)", func(size int) string {
+			return linksOf(size, "/.&")
+		}},
+		{"links of 65 byte parameters (over the limit)", func(size int) string {
+			return linksOf(size, strings.Repeat("a", 63)+".+&")
+		}},
 		{"skipped tool declarations", func(size int) string {
 			return `{"tools":[{"functionDeclarations":[` + repeat(size, func(n int) string {
 				return `{"name":"convert_` + strconv.Itoa(n) + `","description":"` + openings[n%len(openings)] + ` a file","parameters":{"type":"OBJECT","properties":{"mimeType":{"type":"STRING","enum":["application/pdf","text/plain"]},"encoding":{"type":"STRING","enum":["utf-8","de","en","US"]}}}}`
@@ -91,8 +115,8 @@ func BenchmarkDetectRequestFeatures_LargeBodies(b *testing.B) {
 			b.SetBytes(int64(len(body)))
 			b.ReportAllocs()
 			for n := 0; n < b.N; n++ {
-				if DetectRequestFeatures(body) != nil {
-					b.Fatal("the body carries no Office document")
+				if (DetectRequestFeatures(body) != nil) != strings.Contains(shape.name, "over the limit") {
+					b.Fatal("wrong verdict")
 				}
 			}
 		})

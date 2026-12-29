@@ -4,6 +4,7 @@ package service
 
 import (
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 
@@ -116,6 +117,12 @@ func officeLinkCases() (office, other []string) {
 		"https://files.example/a.docx;v=1?x=1",
 		"https://files.example/a.docx;",
 		"https://files.example/a%2Edocx;type=pdf",
+		// 分号也可能是名字的一部分。
+		"https://files.example/dl/Q3;Q4-report.docx",
+		"https://files.example/dl/Q3;Q4%20report%2Edocx?x=1",
+		"https://files.example/a.pdf;name=a.docx",
+		"https://files.example/a.png;a.docx",
+		"https://example.et/;a.et",
 		// 结尾的斜杠不算一段。
 		"https://files.example/a.docx/",
 		"https://files.example/a.docx///",
@@ -175,6 +182,12 @@ func officeLinkCases() (office, other []string) {
 		"//example.et/a.docx",
 		"///a.docx",
 		"file:///a.et",
+		// 这两种 scheme 没有主机，后面直接是文件名。
+		"file://report.docx",
+		"FILE://report.docx",
+		"attachment://report.xlsx",
+		"attachment://report.xlsx?x=1",
+		"https://h/fetch?url=attachment%3A%2F%2Freport.xlsx",
 		"https://h/fetch?url=https%3A%2F%2Fexample.et%2Fa.xlsx",
 		"https://h/fetch?url=//example.et/a.xlsx",
 		"https://h/fetch?url=https%3A%2F%2Fexample.et%3Ffile%3Da.docx",
@@ -217,7 +230,9 @@ func officeLinkCases() (office, other []string) {
 		"gs://bucket.et",
 		"ftp://files.example.wps",
 		"svn+ssh://example.dps/",
-		"https://example.et/;a.et",
+		"file://report.pdf",
+		"files://report.docx",
+		"https://files.example/a.docx;v=1.pdf/b.pdf;x",
 		"https://report.docx",
 		"https://report.docx/",
 		"https://report.docx/download",
@@ -245,9 +260,6 @@ func officeLinkCases() (office, other []string) {
 		"https://files.example/a.docx%2Fpreview.png",
 		"https://files.example/a%2Fdocx",
 		"https://files.example/a.docx%3Fv=1",
-		// 分号后面是参数，不是文件名。
-		"https://files.example/a.pdf;name=a.docx",
-		"https://files.example/a.png;a.docx",
 		// 片段不看。
 		"https://files.example/a.png#a.docx",
 		"https://files.example/a.png#?file=a.docx",
@@ -546,6 +558,13 @@ func TestRequestFeatureLinkPath(t *testing.T) {
 		{"svn+ssh://h.x-y/p", "/p", true},
 		{"a1+.-://h/p", "/p", true},
 		{" \t\r\nhttps://example.et/a", "/a", true},
+		// file 和 attachment 没有主机：后面没有斜杠时，那一段是文件名。
+		{"file://a.docx", "a.docx", true},
+		{"Attachment://a.docx", "a.docx", true},
+		{"file://host/a.docx", "/a.docx", true},
+		{"file:///a.docx", "/a.docx", true},
+		{"file://", "", true},
+		{"files://a.docx", "", true},
 		// 没有 authority 的原样返回。
 		{"", "", false},
 		{"a.docx", "a.docx", false},
@@ -576,8 +595,32 @@ func TestRequestFeatureLinkPath(t *testing.T) {
 		require.Equal(t, tc.link, string(input))
 		// 参照实现各写各的，结论要一样。
 		require.Equal(t, tc.authority, officeRefHasAuthority(tc.link), "%q", tc.link)
-		require.Equal(t, requestFeatureOfficeLinkName(input), officeRefIsFileName(officeRefLinkName(tc.link)), "%q", tc.link)
+		require.Equal(t, requestFeatureOfficeLinkName(input), slices.ContainsFunc(officeRefLinkNames(tc.link), officeRefIsFileName), "%q", tc.link)
 	}
+}
+
+// 整个请求体的链接里可能带扩展名的参数超过 requestFeatureMaxLinkParameters 个时不再逐个看，
+// 直接算有；不可能带扩展名的参数不占数。
+func TestDetectRequestFeatures_OfficeLinkParameterLimit(t *testing.T) {
+	const limit, perLink = requestFeatureMaxLinkParameters, 128
+	detect := func(parameter string, count int, last string) bool {
+		part := func(query string) string {
+			return `{"type":"image_url","image_url":{"url":"https://files.example/i.png?` + query + `"}}`
+		}
+		var parts []string
+		for ; count > 0; count -= perLink {
+			parts = append(parts, part(strings.Repeat(parameter, min(count, perLink))))
+		}
+		return DetectRequestFeatures([]byte(officeChatBody(strings.Join(append(parts, part(last)), ",")))) != nil
+	}
+	require.False(t, detect("v=1.5&", limit, ""))
+	require.True(t, detect("v=1.5&", limit+1, ""))
+	require.False(t, detect("v=1&", 4*limit, ""), "none of these can be a file name")
+	require.False(t, detect("+&%41&", 4*limit, ""))
+	require.True(t, detect("v=1&", 4*limit, "file=a.docx"), "a name after them is still found")
+	// 套着的链接里的参数一样占数：每个外层参数里有两个。
+	require.False(t, detect("u=/x?v=1.5%26v=1.5&", limit/3, ""))
+	require.True(t, detect("u=/x?v=1.5%26v=1.5&", limit/3+1, ""))
 }
 
 // 链接只解码开头的 requestFeatureMaxNameBytes 字节。落在这一段里的路径和写完了的参数照常看，
