@@ -33,7 +33,8 @@ type wsUpgradeProvider struct {
 
 	mu     sync.Mutex
 	https  int
-	dials  int
+	dials  int // accepted handshakes
+	asked  int // all handshakes
 	frames [][]byte
 	conns  []int // connection index of each frame
 	header http.Header
@@ -60,6 +61,9 @@ func newWSUpgradeProvider(t *testing.T) *wsUpgradeProvider {
 			_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_http\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n")
 			return
 		}
+		p.mu.Lock()
+		p.asked++
+		p.mu.Unlock()
 		if p.wsStatus != 0 {
 			http.Error(w, "no websocket here", p.wsStatus)
 			return
@@ -253,12 +257,29 @@ func TestOpenAIWSUpgradeHandshakeRefusedKeepsHTTPAndFailsOver(t *testing.T) {
 		require.Empty(t, rec.Body.String())
 		require.Equal(t, i, p.https)
 	}
+	require.Equal(t, 1, p.asked, "a refused handshake is not repeated for every request")
 	// An opted-in account still serves over HTTP what HTTP accepts.
 	p.httpLimit = 1 << 20
 	svc = newWSUpgradeService()
 	result, _, err := wsUpgradeForward(t, svc, p.account(map[string]any{OpenAIWSUpgradeMinBytesExtraKey: 1}), wsUpgradeBody("s", true, wsUpgradeUser("one")))
 	require.NoError(t, err)
 	require.Equal(t, 3, result.Usage.InputTokens)
+}
+
+func TestOpenAIWSUpgradeIgnoresA426ForAnotherProtocol(t *testing.T) {
+	require.True(t, openAIWSUpgradeDemanded(http.Header{"Upgrade": {"websocket"}}, nil))
+	require.True(t, openAIWSUpgradeDemanded(nil, []byte(wsUpgradeRequired)))
+	require.False(t, openAIWSUpgradeDemanded(http.Header{"Upgrade": {"TLS/1.3"}}, []byte(`{"error":{"message":"update your client"}}`)))
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, http.MethodPost, r.Method)
+		w.WriteHeader(http.StatusUpgradeRequired)
+		_, _ = io.WriteString(w, `{"error":{"message":"update your client"}}`)
+	}))
+	defer upstream.Close()
+	account := (&wsUpgradeProvider{Server: upstream}).account(nil)
+	_, _, err := wsUpgradeForward(t, newWSUpgradeService(), account, wsUpgradeBody("s", true, wsUpgradeUser("one")))
+	var failover *UpstreamFailoverError
+	require.ErrorAs(t, err, &failover)
 }
 
 func TestOpenAIWSUpgradeDisabledAccountsStayOnHTTP(t *testing.T) {
@@ -370,6 +391,10 @@ func TestOpenAIWSUpgradeConcurrentTurnsNeverShareAConnection(t *testing.T) {
 		return true
 	}
 	svc, account := newWSUpgradeService(), p.account(map[string]any{OpenAIWSUpgradeMinBytesExtraKey: 1})
+	for i := range 3 { // every conversation already has an idle connection to compete for
+		_, _, err := wsUpgradeForward(t, svc, account, wsUpgradeBody(fmt.Sprint("s", i), true, wsUpgradeUser("seed")))
+		require.NoError(t, err)
+	}
 	var wg sync.WaitGroup
 	for i := 0; i < 40; i++ {
 		wg.Add(1)
