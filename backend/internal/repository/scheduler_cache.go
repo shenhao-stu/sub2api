@@ -1448,6 +1448,7 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
 		"responses_websockets_v2_enabled",
 		"openai_ws_enabled",
 		"openai_ws_force_http",
+		service.OpenAIWSUpgradeMinBytesExtraKey,
 		"openai_responses_mode",
 		"openai_responses_supported",
 		"alpha_search_unavailable_until",
