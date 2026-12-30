@@ -6,8 +6,10 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"slices"
 	"strconv"
@@ -15,6 +17,8 @@ import (
 	"sync"
 	"time"
 
+	coderws "github.com/coder/websocket"
+	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
 
@@ -24,9 +28,11 @@ import (
 // *http.Response, so failover, keepalive, first-output deadlines and usage
 // accounting remain the single HTTP implementation.
 //
-// One connection is kept per conversation. When the next request provably
-// extends the previous one, only the new input items are sent together with
-// previous_response_id; in every other case the full request is sent.
+// A connection remembers its last response. When the next request provably
+// extends it, only the new input items are sent together with
+// previous_response_id; in every other case the full request is sent. Agents
+// that work in parallel share one conversation identity, so a conversation keeps
+// one connection for each of its branches, within bounded idle-pool limits.
 //
 // gateway.openai_ws.force_http selects the default forwarding path and stays in
 // charge of it; the upgrade applies only where a provider refuses HTTP or an
@@ -47,6 +53,7 @@ const (
 	openAIWSUpgradePingAfter       = 15 * time.Second
 	openAIWSUpgradePingTimeout     = 2 * time.Second
 	openAIWSUpgradeMaxPerAccount   = 32
+	openAIWSUpgradeMaxPerKey       = 8
 	openAIWSUpgradeErrorBodyLimit  = 64 << 10
 	openAIWSUpgradeRejectedRetries = 2
 )
@@ -54,7 +61,7 @@ const (
 type openAIWSUpgrader struct {
 	mu       sync.Mutex
 	learned  map[int64]openAIWSUpgradeLearned
-	sessions map[string]*openAIWSUpgradeSession
+	sessions map[string][]*openAIWSUpgradeSession
 }
 
 type openAIWSUpgradeLearned struct {
@@ -69,7 +76,7 @@ type openAIWSUpgradeFrame struct {
 }
 
 // openAIWSUpgradeSession is owned by one turn while busy; its conversation
-// state is only touched by that owner.
+// state is only touched by that owner, and read under the lock while idle.
 type openAIWSUpgradeSession struct {
 	key       string // empty: never reused
 	accountID int64
@@ -83,9 +90,14 @@ type openAIWSUpgradeSession struct {
 	idle     *time.Timer
 
 	responseID string
-	options    [sha256.Size]byte
-	items      [][sha256.Size]byte
+	lastID     string // also remembered when explicit state prevents automatic increments
+	options    openAIWSUpgradeMembers
+	items      [][sha256.Size]byte // the last request's input, then its answer
+	answer     []openAIWSUpgradeMembers
 }
+
+// openAIWSUpgradeMembers holds the digest of every member of a JSON object.
+type openAIWSUpgradeMembers map[string][sha256.Size]byte
 
 // doOpenAIResponsesUpstream sends the request over HTTP and moves it to
 // WebSocket when the provider requires that.
@@ -179,12 +191,12 @@ func (u *openAIWSUpgrader) block(accountID int64) {
 // openAIWSUpgradeRoundTrip performs one turn. dispatched is false only when the
 // provider cannot have received a complete request.
 func (s *OpenAIGatewayService) openAIWSUpgradeRoundTrip(req *http.Request, proxyURL string, account *Account) (_ *http.Response, dispatched bool, _ error) {
-	turn, err := newOpenAIWSUpgradeTurn(req, account.ID)
+	turn, err := newOpenAIWSUpgradeTurn(req, account.ID, proxyURL)
 	if err != nil {
 		return nil, false, err
 	}
 	ctx, u, started := req.Context(), &s.openaiWSUpgrade, time.Now()
-	sess := u.checkout(ctx, turn.key)
+	sess := u.checkout(ctx, turn)
 	for rejected := 0; ; {
 		reused, handshake := sess != nil, http.Header(nil)
 		if sess == nil {
@@ -216,6 +228,9 @@ func (s *OpenAIGatewayService) openAIWSUpgradeRoundTrip(req *http.Request, proxy
 		first, eventType, err := sess.next(ctx, nil)
 		if err != nil {
 			u.release(sess, false)
+			if openAIWSUpgradeRefused(err) {
+				return openAIWSUpgradeErrorResponse(req, openAIWSUpgradeRefusal), true, nil
+			}
 			return nil, true, &HTTPUpstreamAttemptError{Err: err, RequestMayHaveBeenSent: true, ConnectionReused: reused, Elapsed: time.Since(started)}
 		}
 		if eventType == "error" {
@@ -238,7 +253,7 @@ func (s *OpenAIGatewayService) openAIWSUpgradeRoundTrip(req *http.Request, proxy
 			return openAIWSUpgradeErrorResponse(req, first), true, nil
 		}
 		slog.Info("openai_ws_upgrade_turn", "account_id", account.ID, "body_bytes", req.ContentLength,
-			"sent_bytes", len(frame), "incremental", incremental, "connection_reused", reused,
+			"sent_bytes", len(frame), "incremental", incremental, "connection_reused", reused, "changed", turn.changed(sess),
 			"first_event_ms", time.Since(started).Milliseconds())
 		body := &openAIWSUpgradeBody{ctx: ctx, upgrader: u, sess: sess, turn: turn, closed: make(chan struct{})}
 		body.accept(first, eventType)
@@ -305,8 +320,8 @@ func closeOpenAIWSUpgradeSession(sess *openAIWSUpgradeSession) {
 	_ = sess.conn.Close()
 }
 
-// store makes a dialed session reusable when its conversation has no live
-// session and the account has room.
+// store makes a dialed session reusable while its conversation and the account
+// have room, or an idle session can give way.
 func (u *openAIWSUpgrader) store(sess *openAIWSUpgradeSession, key string) {
 	if key == "" {
 		return
@@ -319,76 +334,88 @@ func (u *openAIWSUpgrader) store(sess *openAIWSUpgradeSession, key string) {
 			closeOpenAIWSUpgradeSession(evicted)
 		}
 	}()
-	if u.sessions[key] != nil {
-		return
-	}
-	count := 0
-	for _, other := range u.sessions {
-		if other.accountID != sess.accountID {
-			continue
+	full := u.sessions[key]
+	if len(full) < openAIWSUpgradeMaxPerKey {
+		full = nil
+		for _, sessions := range u.sessions {
+			if sessions[0].accountID == sess.accountID {
+				full = append(full, sessions...)
+			}
 		}
-		count++
-		if !other.busy && (evicted == nil || other.lastUsed.Before(evicted.lastUsed)) {
-			evicted = other
+		if len(full) < openAIWSUpgradeMaxPerAccount {
+			full = nil
 		}
 	}
-	if count < openAIWSUpgradeMaxPerAccount {
-		evicted = nil
-	} else if evicted == nil {
-		return
-	} else {
+	if full != nil {
+		if evicted = longestIdleOpenAIWSUpgradeSession(full); evicted == nil {
+			return
+		}
 		u.removeLocked(evicted)
 	}
 	if u.sessions == nil {
-		u.sessions = make(map[string]*openAIWSUpgradeSession)
+		u.sessions = make(map[string][]*openAIWSUpgradeSession)
 	}
 	sess.key = key
-	u.sessions[key] = sess
+	u.sessions[key] = append(u.sessions[key], sess)
+}
+
+func longestIdleOpenAIWSUpgradeSession(sessions []*openAIWSUpgradeSession) (oldest *openAIWSUpgradeSession) {
+	for _, sess := range sessions {
+		if !sess.busy && (oldest == nil || sess.lastUsed.Before(oldest.lastUsed)) {
+			oldest = sess
+		}
+	}
+	return oldest
 }
 
 func (u *openAIWSUpgrader) removeLocked(sess *openAIWSUpgradeSession) {
 	if sess.idle != nil {
 		sess.idle.Stop()
 	}
-	if u.sessions[sess.key] == sess {
+	kept := slices.DeleteFunc(u.sessions[sess.key], func(other *openAIWSUpgradeSession) bool { return other == sess })
+	if len(kept) == 0 {
 		delete(u.sessions, sess.key)
+	} else {
+		u.sessions[sess.key] = kept
 	}
 }
 
-// checkout claims the idle session of a conversation, or returns nil.
-func (u *openAIWSUpgrader) checkout(ctx context.Context, key string) *openAIWSUpgradeSession {
-	u.mu.Lock()
-	sess := u.sessions[key]
-	if sess == nil || sess.busy {
-		u.mu.Unlock()
-		return nil
-	}
-	sess.busy = true
-	if sess.idle != nil {
-		sess.idle.Stop()
-	}
-	idleFor := time.Since(sess.lastUsed)
-	u.mu.Unlock()
-
-	alive := time.Since(sess.createdAt) < openAIWSUpgradeMaxAge
-	for drained := false; alive && !drained; {
-		select {
-		case frame := <-sess.frames: // between turns only a close or a side-channel event can arrive
-			alive = frame.err == nil
-		default:
-			drained = true
+// checkout claims the idle session that suits the turn best, or returns nil when
+// the turn should get a connection of its own.
+func (u *openAIWSUpgrader) checkout(ctx context.Context, turn *openAIWSUpgradeTurn) *openAIWSUpgradeSession {
+	for {
+		u.mu.Lock()
+		sess := turn.choose(u.sessions[turn.key])
+		if sess == nil {
+			u.mu.Unlock()
+			return nil
 		}
-	}
-	if alive && idleFor > openAIWSUpgradePingAfter {
-		pingCtx, cancel := context.WithTimeout(ctx, openAIWSUpgradePingTimeout)
-		alive = sess.conn.Ping(pingCtx) == nil
-		cancel()
-	}
-	if !alive {
+		sess.busy = true
+		if sess.idle != nil {
+			sess.idle.Stop()
+		}
+		idleFor := time.Since(sess.lastUsed)
+		u.mu.Unlock()
+
+		alive := time.Since(sess.createdAt) < openAIWSUpgradeMaxAge
+		for drained := false; alive && !drained; {
+			select {
+			case frame := <-sess.frames: // between turns only a close or a side-channel event can arrive
+				alive = frame.err == nil
+			default:
+				drained = true
+			}
+		}
+		if alive && idleFor > openAIWSUpgradePingAfter {
+			pingCtx, cancel := context.WithTimeout(ctx, openAIWSUpgradePingTimeout)
+			alive = sess.conn.Ping(pingCtx) == nil
+			cancel()
+		}
+		if alive {
+			return sess
+		}
 		u.release(sess, false)
-		return nil
 	}
-	return sess
 }
 
 func (u *openAIWSUpgrader) release(sess *openAIWSUpgradeSession, keep bool) {
@@ -407,7 +434,7 @@ func (u *openAIWSUpgrader) release(sess *openAIWSUpgradeSession, keep bool) {
 
 func (u *openAIWSUpgrader) expire(sess *openAIWSUpgradeSession) {
 	u.mu.Lock()
-	expired := !sess.busy && time.Since(sess.lastUsed) >= openAIWSUpgradeIdleTTL && u.sessions[sess.key] == sess
+	expired := !sess.busy && time.Since(sess.lastUsed) >= openAIWSUpgradeIdleTTL && slices.Contains(u.sessions[sess.key], sess)
 	if expired {
 		u.removeLocked(sess)
 	}
@@ -442,10 +469,11 @@ func (sess *openAIWSUpgradeSession) next(ctx context.Context, closed <-chan stru
 }
 
 type openAIWSUpgradeTurn struct {
+	parent  string // explicit state must never be attached to a sibling branch
 	key     string
 	fields  map[string]json.RawMessage
 	input   []json.RawMessage
-	options [sha256.Size]byte
+	options openAIWSUpgradeMembers
 	items   [][sha256.Size]byte // nil: this request can neither use nor seed increments
 }
 
@@ -453,7 +481,27 @@ type openAIWSUpgradeTurn struct {
 // per frame.
 var openAIWSUpgradeVolatileFields = []string{"type", "input", "stream", "stream_options", "client_metadata"}
 
-func newOpenAIWSUpgradeTurn(req *http.Request, accountID int64) (*openAIWSUpgradeTurn, error) {
+type openAIWSUpgradeScopeKey struct{}
+
+// An authenticated principal is mandatory. Multiplexing gateways can carry a
+// user discriminator even when account affinity is off. Like Session-Id, it
+// only splits sockets inside a principal, never grants access or changes routing.
+// Keep this local to the transport; never send an internal identity upstream.
+func scopeOpenAIWSUpgrade(req *http.Request, c *gin.Context) *http.Request {
+	scope := ""
+	if c != nil && c.Request != nil {
+		if key := getAPIKeyFromContext(c); key != nil {
+			if principal := openAIRelayPrincipal(c.Request.Context(), key.UserID, key.ID); principal != "" {
+				encoded, _ := json.Marshal([]string{principal, c.GetHeader("Session-Id"), c.GetHeader(AccountAffinityHeader)})
+				digest := sha256.Sum256(encoded)
+				scope = fmt.Sprintf("%x", digest)
+			}
+		}
+	}
+	return req.WithContext(context.WithValue(req.Context(), openAIWSUpgradeScopeKey{}, scope))
+}
+
+func newOpenAIWSUpgradeTurn(req *http.Request, accountID int64, route string) (*openAIWSUpgradeTurn, error) {
 	reader, err := req.GetBody()
 	if err != nil {
 		return nil, err
@@ -462,6 +510,9 @@ func newOpenAIWSUpgradeTurn(req *http.Request, accountID int64) (*openAIWSUpgrad
 	turn := &openAIWSUpgradeTurn{}
 	if err := json.NewDecoder(reader).Decode(&turn.fields); err != nil {
 		return nil, err
+	}
+	if turn.fields == nil {
+		return nil, errors.New("invalid Responses object")
 	}
 	turn.fields["type"], turn.fields["stream"] = json.RawMessage(`"response.create"`), json.RawMessage(`true`)
 	var conversation string
@@ -474,26 +525,31 @@ func newOpenAIWSUpgradeTurn(req *http.Request, accountID int64) (*openAIWSUpgrad
 	}
 	// Credentials, endpoint and client session are part of the handshake, so a
 	// request that differs in any of them needs its own connection.
-	identity := sha256.Sum256([]byte(strings.Join([]string{req.URL.String(), req.Header.Get("Authorization"), req.Header.Get("Session_id"), conversation}, "\x00")))
+	scope, _ := req.Context().Value(openAIWSUpgradeScopeKey{}).(string)
+	if scope == "" {
+		return turn, nil
+	}
+	encoded, _ := json.Marshal([]string{req.URL.String(), req.Header.Get("Authorization"), req.Header.Get("Session_id"), conversation, scope, route})
+	identity := sha256.Sum256(encoded)
 	turn.key = strconv.FormatInt(accountID, 10) + "|" + string(identity[:])
+	_ = json.Unmarshal(turn.fields["previous_response_id"], &turn.parent)
 	if turn.fields["previous_response_id"] != nil || turn.fields["conversation"] != nil ||
 		json.Unmarshal(turn.fields["input"], &turn.input) != nil {
 		return turn, nil // the provider already owns this conversation's state
 	}
-	options := make(map[string]json.RawMessage, len(turn.fields))
+	turn.options = make(openAIWSUpgradeMembers, len(turn.fields))
 	for name, value := range turn.fields {
 		if !slices.Contains(openAIWSUpgradeVolatileFields, name) {
-			options[name] = value
+			turn.options[name] = sha256.Sum256(value)
 		}
 	}
-	encoded, err := json.Marshal(options)
-	if err != nil {
-		return nil, err
-	}
-	turn.options = sha256.Sum256(encoded)
 	items := make([][sha256.Size]byte, len(turn.input))
-	for i, item := range turn.input {
-		if items[i], err = openAIWSUpgradeItemDigest(item); err != nil {
+	for i, raw := range turn.input {
+		item, err := decodeOpenAIWSUpgradeItem(raw)
+		if err != nil {
+			return turn, nil
+		}
+		if items[i], err = digestOpenAIWSUpgradeJSON(item); err != nil {
 			return turn, nil
 		}
 	}
@@ -501,28 +557,204 @@ func newOpenAIWSUpgradeTurn(req *http.Request, accountID int64) (*openAIWSUpgrad
 	return turn, nil
 }
 
-// openAIWSUpgradeItemDigest identifies a conversation item by its content. A
+// extends reports whether the request strictly continues the session's last response.
+func (t *openAIWSUpgradeTurn) extends(sess *openAIWSUpgradeSession) bool {
+	known := len(sess.items)
+	return t.items != nil && sess.responseID != "" && len(t.items) > known &&
+		slices.Equal(t.items[:known], sess.items) && maps.Equal(t.options, sess.options)
+}
+
+// choose picks an idle session: the one with the longest history this request
+// extends, else one whose last request it repeats or continues in another way.
+// Any other session belongs to a different branch and is only taken over when
+// the conversation may not open more connections. An explicit parent must match exactly;
+// other opaque requests can reuse the most recently active connection.
+func (t *openAIWSUpgradeTurn) choose(sessions []*openAIWSUpgradeSession) (best *openAIWSUpgradeSession) {
+	if t.parent != "" {
+		for _, sess := range sessions {
+			if !sess.busy && (sess.lastID == t.parent || sess.responseID == t.parent) {
+				return sess
+			}
+		}
+		return nil
+	}
+	bestExtends, bestKnown := false, 0
+	for _, sess := range sessions {
+		if sess.busy {
+			continue
+		}
+		if t.items == nil {
+			if best == nil || sess.lastUsed.After(best.lastUsed) {
+				best = sess
+			}
+			continue
+		}
+		extends, known := t.extends(sess), len(sess.items)
+		if !extends {
+			known -= len(sess.answer)
+			if known == 0 || len(t.items) < known || !slices.Equal(t.items[:known], sess.items[:known]) {
+				continue
+			}
+		}
+		if best == nil || (extends && !bestExtends) || (extends == bestExtends && known > bestKnown) {
+			best, bestExtends, bestKnown = sess, extends, known
+		}
+	}
+	if best == nil && len(sessions) >= openAIWSUpgradeMaxPerKey {
+		best = longestIdleOpenAIWSUpgradeSession(sessions)
+	}
+	return best
+}
+
+// changed names what kept a request from extending the session. It is logged, so
+// it carries item types and member names only.
+func (t *openAIWSUpgradeTurn) changed(sess *openAIWSUpgradeSession) string {
+	if t.items == nil || sess.responseID == "" || t.extends(sess) {
+		return ""
+	}
+	if !maps.Equal(t.options, sess.options) {
+		return "options:" + differingOpenAIWSUpgradeMembers(t.options, sess.options)
+	}
+	for i, known := range sess.items {
+		if i >= len(t.items) {
+			break
+		}
+		if t.items[i] == known {
+			continue
+		}
+		asked := len(sess.items) - len(sess.answer)
+		if i < asked {
+			break
+		}
+		item, err := decodeOpenAIWSUpgradeItem(t.input[i])
+		if err != nil {
+			break
+		}
+		kind, _ := item["type"].(string)
+		return "answer:" + openAIWSUpgradeLabel(kind) + ":" + differingOpenAIWSUpgradeMembers(digestOpenAIWSUpgradeMembers(item), sess.answer[i-asked])
+	}
+	return "history"
+}
+
+// These labels are printed to operational logs. Arbitrary client-controlled
+// member names and type strings may contain user content or control bytes.
+func openAIWSUpgradeLabel(s string) string {
+	switch s {
+	case "message", "function_call", "custom_tool_call", "function_call_output", "custom_tool_call_output",
+		"tool_search_call", "tool_search_output", "local_shell_call", "web_search_call", "image_generation_call",
+		"item_reference", "type", "role", "name", "phase", "content", "output", "arguments", "call_id",
+		"action", "reasoning", "encrypted_content", "summary", "model", "instructions", "tools", "tool_choice",
+		"max_output_tokens", "parallel_tool_calls", "store", "temperature", "text", "top_p", "include",
+		"prompt_cache_key", "prompt_cache_retention", "service_tier", "truncation", "metadata":
+		return s
+	default:
+		return "other"
+	}
+}
+
+func differingOpenAIWSUpgradeMembers(a, b openAIWSUpgradeMembers) string {
+	var names []string
+	for name, digest := range a {
+		if other, ok := b[name]; !ok || other != digest {
+			names = append(names, name)
+		}
+	}
+	for name := range b {
+		if _, ok := a[name]; !ok {
+			names = append(names, name)
+		}
+	}
+	for i, name := range names {
+		names[i] = openAIWSUpgradeLabel(name)
+	}
+	slices.Sort(names)
+	joined := strings.Join(slices.Compact(names), ",")
+	return joined[:min(len(joined), 120)]
+}
+
+// decodeOpenAIWSUpgradeItem reduces a conversation item to what identifies it. A
 // client echoes output items back without server-assigned id/status and without
-// empty members, so those are ignored on both sides. Anything else that differs
-// yields another digest and therefore a full request.
-func openAIWSUpgradeItemDigest(raw []byte) (digest [sha256.Size]byte, err error) {
+// empty members, and Codex also leaves out the sealed forms of a call or message
+// for providers other than OpenAI, so those are ignored on both sides. Anything
+// else that differs yields another digest and therefore a full request.
+func decodeOpenAIWSUpgradeItem(raw []byte) (map[string]any, error) {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
 	var item map[string]any
-	if err = decoder.Decode(&item); err != nil {
-		return digest, err
+	if err := decoder.Decode(&item); err != nil {
+		return nil, err
+	}
+	if item == nil {
+		return nil, errors.New("null Responses item")
 	}
 	if item["type"] == nil && item["role"] != nil {
 		item["type"] = "message"
 	}
-	if item["type"] != "item_reference" {
+	switch item["type"] {
+	case "message", "reasoning", "function_call", "custom_tool_call", "tool_search_call", "local_shell_call", "web_search_call", "image_generation_call", "function_call_output", "custom_tool_call_output", "tool_search_output":
 		delete(item, "id")
 	}
 	delete(item, "status")
 	delete(item, "internal_chat_message_metadata_passthrough")
+	// A client can omit the sealed copy of a visible message or call.
+	// Never collapse distinct opaque items with no corresponding visible data.
+	visible := false
+	switch item["type"] {
+	case "message":
+		switch v := item["content"].(type) {
+		case []any:
+			visible = len(v) > 0
+		case string:
+			visible = v != ""
+		}
+	case "function_call", "tool_search_call":
+		visible = item["arguments"] != nil
+	case "custom_tool_call":
+		visible = item["input"] != nil
+	case "local_shell_call", "web_search_call":
+		visible = item["action"] != nil
+	case "image_generation_call":
+		visible = item["result"] != nil
+	}
+	if visible {
+		delete(item, "encrypted_function_args")
+		delete(item, "encrypted_content")
+	}
 	dropEmptyJSONMembers(item)
-	encoded, err := json.Marshal(item)
+	return item, nil
+}
+
+func digestOpenAIWSUpgradeJSON(value any) ([sha256.Size]byte, error) {
+	encoded, err := json.Marshal(value)
 	return sha256.Sum256(encoded), err
+}
+
+func digestOpenAIWSUpgradeMembers(item map[string]any) openAIWSUpgradeMembers {
+	members := make(openAIWSUpgradeMembers, len(item))
+	for name, value := range item {
+		members[name], _ = digestOpenAIWSUpgradeJSON(value)
+	}
+	return members
+}
+
+// answered applies to an output item what request normalization does to its echo,
+// which may drop the item altogether.
+func (t *openAIWSUpgradeTurn) answered(raw string) (items []map[string]any, err error) {
+	body, _, err := normalizeOpenAIAPIKeyStoreFalseReasoningReplay([]byte(`{"input":[`+raw+`]}`), string(t.fields["store"]) == "false")
+	if err != nil {
+		return nil, err
+	}
+	if body, _, err = sanitizeOpenAIResponsesInputItemIDs(body); err != nil {
+		return nil, err
+	}
+	for _, echo := range gjson.GetBytes(body, "input").Array() {
+		item, err := decodeOpenAIWSUpgradeItem([]byte(echo.Raw))
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, nil
 }
 
 func dropEmptyJSONMembers(value any) {
@@ -544,14 +776,12 @@ func dropEmptyJSONMembers(value any) {
 // frame encodes the turn for sess: the new items only when the request strictly
 // extends what the connection's last response already contains.
 func (t *openAIWSUpgradeTurn) frame(sess *openAIWSUpgradeSession) (frame []byte, incremental bool, err error) {
-	known := len(sess.items)
-	if t.items != nil && sess.responseID != "" && sess.options == t.options &&
-		len(t.items) > known && slices.Equal(t.items[:known], sess.items) {
+	if t.extends(sess) {
 		fields := make(map[string]json.RawMessage, len(t.fields)+1)
 		for name, value := range t.fields {
 			fields[name] = value
 		}
-		if fields["input"], err = marshalOpenAIUpstreamJSON(t.input[known:]); err != nil {
+		if fields["input"], err = marshalOpenAIUpstreamJSON(t.input[len(sess.items):]); err != nil {
 			return nil, false, err
 		}
 		if fields["previous_response_id"], err = json.Marshal(sess.responseID); err != nil {
@@ -566,16 +796,18 @@ func (t *openAIWSUpgradeTurn) frame(sess *openAIWSUpgradeSession) (frame []byte,
 
 // openAIWSUpgradeBody renders one WebSocket turn as an SSE stream.
 type openAIWSUpgradeBody struct {
-	ctx      context.Context
-	upgrader *openAIWSUpgrader
-	sess     *openAIWSUpgradeSession
-	turn     *openAIWSUpgradeTurn
-	pending  []byte
-	outputs  [][sha256.Size]byte
-	opaque   bool // an output item could not be identified
-	ended    bool
-	finish   sync.Once
-	closed   chan struct{}
+	ctx       context.Context
+	upgrader  *openAIWSUpgrader
+	sess      *openAIWSUpgradeSession
+	turn      *openAIWSUpgradeTurn
+	pending   []byte
+	outputs   [][sha256.Size]byte
+	answer    []openAIWSUpgradeMembers
+	doneCount int
+	opaque    bool // an output item could not be identified
+	ended     bool
+	finish    sync.Once
+	closed    chan struct{}
 }
 
 func (b *openAIWSUpgradeBody) Read(p []byte) (int, error) {
@@ -610,15 +842,35 @@ func (b *openAIWSUpgradeBody) accept(data []byte, eventType string) {
 	b.pending = append(append(b.pending, data...), "\n\n"...)
 	switch {
 	case eventType == "response.output_item.done":
-		digest, err := openAIWSUpgradeItemDigest([]byte(gjson.GetBytes(data, "item").Raw))
+		raw := gjson.GetBytes(data, "item")
+		if !raw.IsObject() {
+			b.opaque = true
+			break
+		}
+		b.doneCount++
+		items, err := b.turn.answered(raw.Raw)
 		b.opaque = b.opaque || err != nil
-		b.outputs = append(b.outputs, digest)
+		for _, item := range items {
+			digest, err := digestOpenAIWSUpgradeJSON(item)
+			b.opaque = b.opaque || err != nil
+			b.outputs, b.answer = append(b.outputs, digest), append(b.answer, digestOpenAIWSUpgradeMembers(item))
+		}
 	case eventType == "response.completed":
 		b.ended = true
 		b.sess.responseID = ""
-		if id := gjson.GetBytes(data, "response.id").String(); id != "" && b.turn.items != nil && !b.opaque {
+		b.sess.lastID = gjson.GetBytes(data, "response.id").String()
+		// A final-only answer can contain output absent from the incremental
+		// event stream. Do not silently duplicate it in a later delta.
+		if n := gjson.GetBytes(data, "response.output.#"); n.Exists() && int(n.Int()) != b.doneCount {
+			b.opaque = true
+		}
+		if status := gjson.GetBytes(data, "response.status").String(); status != "" && status != "completed" {
+			b.opaque = true
+		}
+		b.sess.items, b.sess.answer, b.sess.options = nil, nil, nil
+		if id := b.sess.lastID; id != "" && b.turn.items != nil && !b.opaque {
 			b.sess.responseID, b.sess.options = id, b.turn.options
-			b.sess.items = append(slices.Clone(b.turn.items), b.outputs...)
+			b.sess.items, b.sess.answer = append(slices.Clone(b.turn.items), b.outputs...), b.answer
 		}
 		b.end(true)
 	case eventType == "error" || isOpenAIWSTerminalEvent(eventType):
@@ -653,6 +905,27 @@ func openAIWSUpgradeResponseHeader(handshake http.Header) http.Header {
 		}
 	}
 	return header
+}
+
+// openAIWSUpgradeRefusals are the close reasons a gateway gives while it still
+// looks for capacity, before it forwards the request to anyone. The same close
+// status also ends turns that are already running (a lost lease, a preempted
+// session), so any other reason leaves the outcome unknown.
+var openAIWSUpgradeRefusals = []string{
+	"no available account",
+	"account is busy, please retry later",
+	"too many concurrent requests, please retry later",
+	"upstream websocket connect timeout",
+	"upstream websocket is busy, please retry later",
+}
+
+var openAIWSUpgradeRefusal = []byte(`{"type":"error","status":503,"error":{"type":"server_error","code":"websocket_try_again_later","message":"Upstream has no capacity for this request"}}`)
+
+// openAIWSUpgradeRefused reports whether the provider closed the connection
+// instead of starting the turn, so that another account may serve it.
+func openAIWSUpgradeRefused(err error) bool {
+	var closed coderws.CloseError
+	return errors.As(err, &closed) && closed.Code == coderws.StatusTryAgainLater && slices.Contains(openAIWSUpgradeRefusals, closed.Reason)
 }
 
 // openAIWSUpgradeErrorResponse restores the HTTP error a rejected turn stands for.

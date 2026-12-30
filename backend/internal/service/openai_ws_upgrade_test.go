@@ -5,10 +5,12 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -27,9 +29,11 @@ const wsUpgradeRequired = `{"error":{"message":"Large context request (491 KB >=
 // WebSocket turns through onTurn.
 type wsUpgradeProvider struct {
 	*httptest.Server
-	httpLimit int
-	wsStatus  int // non-zero: refuse the handshake
-	onTurn    func(turn int, frame []byte, send func(string)) (keepOpen bool)
+	httpLimit   int
+	wsStatus    int                // non-zero: refuse the handshake
+	closeWith   coderws.StatusCode // non-zero: close with this status instead of answering
+	closeReason string
+	onTurn      func(turn int, frame []byte, send func(string)) (keepOpen bool)
 
 	mu     sync.Mutex
 	https  int
@@ -88,6 +92,10 @@ func newWSUpgradeProvider(t *testing.T) *wsUpgradeProvider {
 			p.frames, p.conns = append(p.frames, frame), append(p.conns, index)
 			turn := len(p.frames)
 			p.mu.Unlock()
+			if p.closeWith != 0 {
+				_ = conn.Close(p.closeWith, p.closeReason)
+				return
+			}
 			if !p.onTurn(turn, frame, func(event string) { _ = conn.Write(r.Context(), coderws.MessageText, []byte(event)) }) {
 				return
 			}
@@ -118,7 +126,7 @@ func (directUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Res
 }
 
 func newWSUpgradeService() *OpenAIGatewayService {
-	cfg := &config.Config{}
+	cfg := &config.Config{RunMode: config.RunModeSimple}
 	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
 	return &OpenAIGatewayService{cfg: cfg, httpUpstream: directUpstream{}}
 }
@@ -147,6 +155,7 @@ func wsUpgradeForward(t *testing.T, svc *OpenAIGatewayService, account *Account,
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	c.Set("api_key", &APIKey{ID: 103, UserID: 203})
 	c.Request.Header.Set("User-Agent", "codex_cli_rs/0.180.0")
 	c.Request.Header.Set("Content-Type", "application/json")
 	result, err := svc.Forward(context.Background(), c, account, body)
@@ -369,8 +378,8 @@ func TestOpenAIWSUpgradeClosedIdleConnectionIsRedialed(t *testing.T) {
 	require.Eventually(t, func() bool {
 		svc.openaiWSUpgrade.mu.Lock()
 		defer svc.openaiWSUpgrade.mu.Unlock()
-		for _, sess := range svc.openaiWSUpgrade.sessions {
-			return len(sess.frames) > 0
+		for _, sessions := range svc.openaiWSUpgrade.sessions {
+			return len(sessions[0].frames) > 0
 		}
 		return false
 	}, 5*time.Second, time.Millisecond)
@@ -408,7 +417,208 @@ func TestOpenAIWSUpgradeConcurrentTurnsNeverShareAConnection(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	require.LessOrEqual(t, len(svc.openaiWSUpgrade.sessions), 3)
+	require.Len(t, svc.openaiWSUpgrade.sessions, 3)
+	for _, sessions := range svc.openaiWSUpgrade.sessions {
+		require.LessOrEqual(t, len(sessions), openAIWSUpgradeMaxPerKey)
+		for _, sess := range sessions {
+			require.False(t, sess.busy)
+		}
+	}
+}
+
+// Sub-agents share the client's conversation identity and run at the same time.
+func TestOpenAIWSUpgradeParallelBranchesEachSendIncrements(t *testing.T) {
+	p := newWSUpgradeProvider(t)
+	var together sync.WaitGroup
+	together.Add(3)
+	p.onTurn = func(turn int, _ []byte, send func(string)) bool {
+		if turn <= 3 { // all three branches are open before any of them ends
+			together.Done()
+			together.Wait()
+		}
+		sendWSUpgradeAnswer(turn, send)
+		return true
+	}
+	svc, account := newWSUpgradeService(), p.account(map[string]any{OpenAIWSUpgradeMinBytesExtraKey: 1})
+	history := make([][]string, 3)
+	ask := func(branch int) {
+		_, rec, err := wsUpgradeForward(t, svc, account, wsUpgradeBody("s", true, history[branch]...))
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		var turn int
+		_, answer, _ := strings.Cut(rec.Body.String(), `"delta":"answer `)
+		_, _ = fmt.Sscanf(answer, "%d", &turn)
+		history[branch] = append(history[branch], wsUpgradeEcho(turn), wsUpgradeUser(fmt.Sprintf("branch %d goes on", branch)))
+	}
+	var wg sync.WaitGroup
+	for branch := range history {
+		history[branch] = []string{wsUpgradeUser("shared"), wsUpgradeUser(fmt.Sprintf("branch %d", branch))}
+		wg.Add(1)
+		go func() { defer wg.Done(); ask(branch) }()
+	}
+	wg.Wait()
+	for round := range 3 {
+		for step := range history {
+			ask((step + round) % 3) // the order changes from round to round
+		}
+	}
+	require.Equal(t, 3, p.dials)
+	owner := map[int]string{}
+	for i, frame := range p.frames {
+		text := gjson.GetBytes(frame, "input.@reverse.0.content.0.text").String()
+		if i < 3 {
+			owner[p.conns[i]] = text
+			continue
+		}
+		require.True(t, gjson.GetBytes(frame, "previous_response_id").Exists(), "turn %d", i+1)
+		require.Equal(t, int64(1), gjson.GetBytes(frame, "input.#").Int())
+		require.Equal(t, owner[p.conns[i]]+" goes on", text, "a branch stays on its own connection")
+	}
+}
+
+func TestOpenAIWSUpgradeConnectionChoice(t *testing.T) {
+	p := newWSUpgradeProvider(t)
+	svc, account := newWSUpgradeService(), p.account(map[string]any{OpenAIWSUpgradeMinBytesExtraKey: 1})
+	send := func(body []byte) (conn int, incremental bool) {
+		_, _, err := wsUpgradeForward(t, svc, account, body)
+		require.NoError(t, err)
+		return p.conns[len(p.conns)-1], gjson.GetBytes(p.frames[len(p.frames)-1], "previous_response_id").Exists()
+	}
+	expect := func(why string, wantConn int, wantIncremental bool, body []byte) {
+		t.Helper()
+		conn, incremental := send(body)
+		require.Equal(t, wantConn, conn, why)
+		require.Equal(t, wantIncremental, incremental, why)
+	}
+	expect("first request", 1, false, wsUpgradeBody("s", true, wsUpgradeUser("one")))
+	expect("unrelated request", 2, false, wsUpgradeBody("s", true, wsUpgradeUser("two")))
+	expect("repeated request", 1, false, wsUpgradeBody("s", true, wsUpgradeUser("one")))
+	expect("answer the client changed", 2, false, wsUpgradeBody("s", true, wsUpgradeUser("two"), wsUpgradeEcho(99), wsUpgradeUser("more")))
+	expect("fork of the first branch", 1, true, wsUpgradeBody("s", true, wsUpgradeUser("one"), wsUpgradeEcho(3), wsUpgradeUser("fork")))
+	expect("first branch after its fork", 3, false, wsUpgradeBody("s", true, wsUpgradeUser("one"), wsUpgradeEcho(3), wsUpgradeUser("own")))
+	expect("longest history wins", 3, true, wsUpgradeBody("s", true, wsUpgradeUser("one"), wsUpgradeEcho(3), wsUpgradeUser("own"), wsUpgradeEcho(6), wsUpgradeUser("next")))
+	expect("other options on the same branch", 3, false, []byte(strings.Replace(string(wsUpgradeBody("s", true,
+		wsUpgradeUser("one"), wsUpgradeEcho(3), wsUpgradeUser("own"), wsUpgradeEcho(6), wsUpgradeUser("next"), wsUpgradeEcho(7), wsUpgradeUser("then"))), `"store":false`, `"store":false,"max_output_tokens":5`, 1)))
+	expect("state the provider holds", 3, true, []byte(strings.Replace(string(wsUpgradeBody("s", true, wsUpgradeUser("held"))), `"store":false`, `"store":false,"previous_response_id":"resp_8"`, 1)))
+	for i := 4; i <= openAIWSUpgradeMaxPerKey; i++ {
+		expect("room for another branch", i, false, wsUpgradeBody("s", true, wsUpgradeUser(fmt.Sprint("branch ", i))))
+	}
+	expect("no room: the longest idle connection", 2, false, wsUpgradeBody("s", true, wsUpgradeUser("one too many")))
+	require.Equal(t, openAIWSUpgradeMaxPerKey, p.dials)
+	require.Zero(t, p.https)
+}
+
+// A client returns the whole answer, but request normalization does not let all
+// of it through to the provider.
+func TestOpenAIWSUpgradeAnswerIsComparedAsItWillBeEchoed(t *testing.T) {
+	p := newWSUpgradeProvider(t)
+	items := []string{
+		`{"id":"rs_1","type":"reasoning","summary":[{"type":"summary_text","text":"thinking"}],"encrypted_content":null}`,
+		`{"id":"rs_2","type":"reasoning","summary":[],"encrypted_content":"opaque"}`,
+		`{"id":"msg_1","type":"message","status":"completed","role":"assistant","call_id":"call_0","content":[{"type":"output_text","text":"doing it","annotations":[]}],"phase":"commentary"}`,
+		`{"id":"fc_1","type":"function_call","status":"completed","call_id":"call_1","name":"shell_command","arguments":"{\"command\": \"ls\"}","encrypted_function_args":["command"],"encrypted_content":"sealed"}`,
+	}
+	echoed := slices.Clone(items) // Codex leaves the sealed forms out
+	echoed[3] = `{"type":"function_call","call_id":"call_1","name":"shell_command","arguments":"{\"command\": \"ls\"}"}`
+	p.onTurn = func(turn int, _ []byte, send func(string)) bool {
+		for _, item := range items {
+			send(`{"type":"response.output_item.done","item":` + item + `}`)
+		}
+		send(fmt.Sprintf(`{"type":"response.completed","response":{"id":"resp_%d","usage":{"input_tokens":1,"output_tokens":1}}}`, turn))
+		return true
+	}
+	svc, account := newWSUpgradeService(), p.account(map[string]any{OpenAIWSUpgradeMinBytesExtraKey: 1})
+	history := []string{wsUpgradeUser("one")}
+	for range 3 {
+		_, _, err := wsUpgradeForward(t, svc, account, wsUpgradeBody("s", true, history...))
+		require.NoError(t, err)
+		history = append(append(history, echoed...), `{"type":"function_call_output","call_id":"call_1","output":"a.txt"}`)
+	}
+	require.Equal(t, 1, p.dials)
+	for i, frame := range p.frames[1:] {
+		require.Equal(t, fmt.Sprintf("resp_%d", i+1), gjson.GetBytes(frame, "previous_response_id").String())
+		require.Equal(t, "function_call_output", gjson.GetBytes(frame, "input.0.type").String())
+		require.Equal(t, int64(1), gjson.GetBytes(frame, "input.#").Int())
+	}
+}
+
+// A provider without capacity says so by closing the connection. Only the
+// reasons given before a request is forwarded allow another account to serve it.
+func TestOpenAIWSUpgradeRefusalMovesToAnotherAccount(t *testing.T) {
+	reasons := map[string]bool{
+		"websocket ingress capacity lease lost; please reconnect": false,
+		openAIWSSessionPreemptedCloseReason:                       false,
+		"upstream service temporarily unavailable":                false,
+		"": false,
+	}
+	for _, reason := range openAIWSUpgradeRefusals {
+		reasons[reason] = true
+	}
+	for reason, refused := range reasons {
+		for _, reused := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%q reused=%v", reason, reused), func(t *testing.T) {
+				p := newWSUpgradeProvider(t)
+				svc, account := newWSUpgradeService(), p.account(map[string]any{OpenAIWSUpgradeMinBytesExtraKey: 1})
+				turns := 1
+				if reused {
+					_, _, err := wsUpgradeForward(t, svc, account, wsUpgradeBody("s", true, wsUpgradeUser("one")))
+					require.NoError(t, err)
+					turns = 2
+				}
+				p.closeWith, p.closeReason = coderws.StatusTryAgainLater, reason
+				_, rec, err := wsUpgradeForward(t, svc, account, wsUpgradeBody("s", true, wsUpgradeUser("one"), wsUpgradeEcho(1), wsUpgradeUser("two")))
+				require.Error(t, err)
+				var failover *UpstreamFailoverError
+				require.Equal(t, refused, errors.As(err, &failover))
+				if refused {
+					require.Equal(t, http.StatusServiceUnavailable, failover.StatusCode)
+					require.False(t, failover.RetryableOnSameAccount)
+					require.True(t, failover.ShouldRetryNextAccount())
+					require.Empty(t, rec.Body.String())
+				}
+				require.Len(t, p.received(), turns, "the turn is sent once")
+				require.Zero(t, p.https)
+				require.Empty(t, svc.openaiWSUpgrade.sessions)
+			})
+		}
+	}
+	require.False(t, openAIWSUpgradeRefused(coderws.CloseError{Code: coderws.StatusInternalError, Reason: "no available account"}))
+}
+
+func TestOpenAIWSUpgradeNamesWhatChanged(t *testing.T) {
+	turn := func(body []byte) *openAIWSUpgradeTurn {
+		req, err := http.NewRequest(http.MethodPost, "http://upstream.invalid/v1/responses", strings.NewReader(string(body)))
+		require.NoError(t, err)
+		parsed, err := newOpenAIWSUpgradeTurn(scopeOpenAIWSUpgrade(req, relayScopeContext(1, 101, "", "s")), 1, "")
+		require.NoError(t, err)
+		return parsed
+	}
+	first := turn(wsUpgradeBody("s", true, wsUpgradeUser("one")))
+	answer, err := first.answered(`{"id":"fc_1","type":"function_call","call_id":"c","name":"run","arguments":"secret-a","extra":true}`)
+	require.NoError(t, err)
+	require.Len(t, answer, 1)
+	digest, err := digestOpenAIWSUpgradeJSON(answer[0])
+	require.NoError(t, err)
+	sess := &openAIWSUpgradeSession{responseID: "resp", options: first.options, items: append(first.items, digest),
+		answer: []openAIWSUpgradeMembers{digestOpenAIWSUpgradeMembers(answer[0])}}
+	echo := func(arguments, extra string) string {
+		return `{"type":"function_call","call_id":"c","name":"run","arguments":"` + arguments + `"` + extra + `}`
+	}
+	for want, body := range map[string][]byte{
+		"":                               wsUpgradeBody("s", true, wsUpgradeUser("one"), echo("secret-a", `,"extra":true`), wsUpgradeUser("two")),
+		"answer:function_call:other":     wsUpgradeBody("s", true, wsUpgradeUser("one"), echo("secret-a", ""), wsUpgradeUser("two")),
+		"answer:function_call:arguments": wsUpgradeBody("s", true, wsUpgradeUser("one"), echo("secret-b", `,"extra":true`), wsUpgradeUser("two")),
+		"answer:message:arguments,call_id,content,name,other,role,type": wsUpgradeBody("s", true, wsUpgradeUser("one"), wsUpgradeUser("two")),
+		"history":           wsUpgradeBody("s", true, wsUpgradeUser("secret-c"), wsUpgradeUser("two")),
+		"options:reasoning": []byte(strings.Replace(string(wsUpgradeBody("s", true, wsUpgradeUser("one"))), `"store":false`, `"store":false,"reasoning":{"effort":"secret-d"}`, 1)),
+	} {
+		require.Equal(t, want, turn(body).changed(sess))
+	}
+	require.Empty(t, first.changed(&openAIWSUpgradeSession{}), "a new connection has nothing to compare with")
+	long := turn([]byte(strings.Replace(string(wsUpgradeBody("s", true, wsUpgradeUser("one"))), `"store":false`, `"`+strings.Repeat("k", 500)+`":1`, 1)))
+	require.LessOrEqual(t, len(long.changed(sess)), 130)
 }
 
 func TestOpenAIWSUpgradeCapsIdleConnectionsPerAccount(t *testing.T) {
@@ -439,4 +649,132 @@ func TestOpenAIWSUpgradeAbandonedBodyDropsConnection(t *testing.T) {
 	_, err = io.ReadAll(resp.Body)
 	require.ErrorIs(t, err, errOpenAIWSUpgradeBodyClosed)
 	require.Empty(t, svc.openaiWSUpgrade.sessions)
+}
+
+func TestOpenAIWSUpgradeSelectsLongestSafeIdlePrefix(t *testing.T) {
+	parse := func(history ...string) *openAIWSUpgradeTurn {
+		req, err := http.NewRequest("POST", "https://provider.invalid/v1/responses", strings.NewReader(string(wsUpgradeBody("s", true, history...))))
+		require.NoError(t, err)
+		turn, err := newOpenAIWSUpgradeTurn(scopeOpenAIWSUpgrade(req, relayScopeContext(1, 101, "", "s")), 1, "")
+		require.NoError(t, err)
+		return turn
+	}
+	turn := parse(wsUpgradeUser("one"), wsUpgradeEcho(1), wsUpgradeUser("two"), wsUpgradeEcho(2), wsUpgradeUser("three"))
+	makeSession := func(n int) *openAIWSUpgradeSession {
+		return &openAIWSUpgradeSession{responseID: fmt.Sprint(n), items: turn.items[:n], answer: make([]openAIWSUpgradeMembers, 1), options: turn.options}
+	}
+	short, long, busy := makeSession(2), makeSession(4), makeSession(4)
+	busy.busy = true
+	require.Nil(t, turn.choose([]*openAIWSUpgradeSession{busy}))
+	require.Same(t, long, turn.choose([]*openAIWSUpgradeSession{busy, short, long}))
+	changed := makeSession(4)
+	changed.options = nil
+	require.Same(t, short, turn.choose([]*openAIWSUpgradeSession{changed, short}))
+}
+
+func TestOpenAIWSUpgradeEchoNormalizesNonPairCallIDWithStoredState(t *testing.T) {
+	turn := &openAIWSUpgradeTurn{fields: map[string]json.RawMessage{"store": json.RawMessage("true")}}
+	items, err := turn.answered(`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}],"call_id":"auxiliary"}`)
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	require.NotContains(t, items[0], "call_id")
+	items, err = turn.answered(`{"type":"function_call","call_id":"pair","name":"read","arguments":"{}"}`)
+	require.NoError(t, err)
+	require.Equal(t, "pair", items[0]["call_id"])
+}
+
+func TestOpenAIWSUpgradeExplicitParentAndLogPrivacy(t *testing.T) {
+	newTurn := func(override string) *openAIWSUpgradeTurn {
+		payload := strings.Replace(string(wsUpgradeBody("common", true, wsUpgradeUser("one"))), `"store":false`, `"store":false`+override, 1)
+		req, err := http.NewRequest("POST", "https://provider.invalid/v1/responses", strings.NewReader(payload))
+		require.NoError(t, err)
+		turn, err := newOpenAIWSUpgradeTurn(scopeOpenAIWSUpgrade(req, relayScopeContext(1, 101, "", "common")), 7, "")
+		require.NoError(t, err)
+		return turn
+	}
+	a := &openAIWSUpgradeSession{responseID: "resp_A", lastUsed: time.Now().Add(-time.Second)}
+	b := &openAIWSUpgradeSession{responseID: "resp_B", lastUsed: time.Now()}
+	pool := []*openAIWSUpgradeSession{a, b}
+	explicit := newTurn(`,"previous_response_id":"resp_A"`)
+	require.Same(t, a, explicit.choose(pool))
+	require.Same(t, b, newTurn(`,"conversation":"conv_one"`).choose(pool))
+	a.busy = true
+	require.Nil(t, explicit.choose(pool))
+	require.Nil(t, newTurn(`,"previous_response_id":"resp_unknown"`).choose(pool))
+	b.options = newTurn("").options
+	require.NotContains(t, newTurn(`,"secret_name_from_customer":123`).changed(b), "secret_name_from_customer")
+}
+
+func TestOpenAIWSUpgradeNoRetryAfterGenerationStarts(t *testing.T) {
+	p := newWSUpgradeProvider(t)
+	svc, account := newWSUpgradeService(), p.account(map[string]any{OpenAIWSUpgradeMinBytesExtraKey: 1})
+	p.onTurn = func(turn int, _ []byte, send func(string)) bool {
+		send(`{"type":"response.created","response":{"id":"resp_started"}}`)
+		send(`{"type":"response.output_text.delta","delta":"partial"}`)
+		return false
+	}
+	_, _, err := wsUpgradeForward(t, svc, account, wsUpgradeBody("s", true, wsUpgradeUser("one")))
+	require.Error(t, err)
+	var switchErr *UpstreamFailoverError
+	require.NotErrorAs(t, err, &switchErr)
+	require.Len(t, p.received(), 1)
+	require.Zero(t, p.https)
+}
+
+type wsUpgradeDiscardConn struct{ openAIWSClientConn }
+
+func (wsUpgradeDiscardConn) Close() error { return nil }
+
+func TestOpenAIWSUpgradeDiscardsDeadConnection(t *testing.T) {
+	u := &openAIWSUpgrader{}
+	sess := &openAIWSUpgradeSession{createdAt: time.Now(), lastUsed: time.Now(), stop: func() {}, conn: wsUpgradeDiscardConn{}, frames: make(chan openAIWSUpgradeFrame, 1)}
+	sess.frames <- openAIWSUpgradeFrame{err: io.EOF}
+	u.store(sess, "k")
+	require.Nil(t, u.checkout(context.Background(), &openAIWSUpgradeTurn{key: "k"}))
+	require.Empty(t, u.sessions)
+}
+
+func TestOpenAIWSUpgradePoolIsolation(t *testing.T) {
+	for _, pass := range []bool{false, true} {
+		key := func(user, k int64, tag, sid, proxy string) string {
+			c := relayScopeContext(user, k, tag, "s")
+			c.Request.Header.Set("Session-Id", sid)
+			req, err := relayScopeBuild(openCodeSessionTestService(), c, relayScopeAccount(false), wsUpgradeBody("s", true, wsUpgradeUser("same")), pass)
+			require.NoError(t, err)
+			turn, err := newOpenAIWSUpgradeTurn(req, 81, proxy)
+			require.NoError(t, err)
+			return turn.key
+		}
+		base := key(1, 101, "getoken:101", "S", "direct")
+		require.NotEmpty(t, base)
+		require.Equal(t, base, key(1, 101, "getoken:101", "S", "direct"))
+		require.NotEqual(t, base, key(1, 101, "getoken:102", "S", "direct"))
+		require.NotEqual(t, base, key(1, 102, "getoken:101", "S", "direct"))
+		require.NotEqual(t, base, key(2, 101, "getoken:101", "S", "direct"))
+		require.NotEqual(t, base, key(1, 101, "getoken:101", "other", "direct"))
+		require.NotEqual(t, base, key(1, 101, "getoken:101", "S", "other"))
+		require.Empty(t, key(0, 0, "getoken:101", "S", "direct"))
+	}
+}
+
+// A transit key may carry several users without account-affinity privileges.
+// Even a colliding cache key, session ID and identical input must stay isolated.
+func TestOpenAIWSUpgradeMultiplexedKeyDoesNotJoinCallers(t *testing.T) {
+	for _, pass := range []bool{false, true} {
+		key := func(uid string) string {
+			c := relayScopeContext(1, 101, "", "collision")
+			c.Request.Header.Set(AccountAffinityHeader, uid)
+			req, err := relayScopeBuild(openCodeSessionTestService(), c, relayScopeAccount(false), wsUpgradeBody("collision", true, wsUpgradeUser("same")), pass)
+			require.NoError(t, err)
+			require.Empty(t, req.Header.Get(AccountAffinityHeader))
+			turn, err := newOpenAIWSUpgradeTurn(req, 81, "direct")
+			require.NoError(t, err)
+			return turn.key
+		}
+		first := key("1001")
+		require.NotEmpty(t, first)
+		require.Equal(t, first, key("1001"))
+		require.NotEqual(t, first, key("1002"))
+		require.NotEqual(t, first, key(""))
+	}
 }
