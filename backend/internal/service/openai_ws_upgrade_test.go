@@ -756,3 +756,25 @@ func TestOpenAIWSUpgradePoolIsolation(t *testing.T) {
 		require.Empty(t, key(0, 0, "getoken:101", "S", "direct"))
 	}
 }
+
+// A transit key may carry several users without account-affinity privileges.
+// Even a colliding cache key, session ID and identical input must stay isolated.
+func TestOpenAIWSUpgradeMultiplexedKeyDoesNotJoinCallers(t *testing.T) {
+	for _, pass := range []bool{false, true} {
+		key := func(uid string) string {
+			c := relayScopeContext(1, 101, "", "collision")
+			c.Request.Header.Set(AccountAffinityHeader, uid)
+			req, err := relayScopeBuild(openCodeSessionTestService(), c, relayScopeAccount(false), wsUpgradeBody("collision", true, wsUpgradeUser("same")), pass)
+			require.NoError(t, err)
+			require.Empty(t, req.Header.Get(AccountAffinityHeader))
+			turn, err := newOpenAIWSUpgradeTurn(req, 81, "direct")
+			require.NoError(t, err)
+			return turn.key
+		}
+		first := key("1001")
+		require.NotEmpty(t, first)
+		require.Equal(t, first, key("1001"))
+		require.NotEqual(t, first, key("1002"))
+		require.NotEqual(t, first, key(""))
+	}
+}

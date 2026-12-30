@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"maps"
@@ -482,16 +483,18 @@ var openAIWSUpgradeVolatileFields = []string{"type", "input", "stream", "stream_
 
 type openAIWSUpgradeScopeKey struct{}
 
-// Only authenticated owner data scopes a pooled socket. The optional legacy
-// session header can split a principal's sockets but cannot join two owners.
+// An authenticated principal is mandatory. Multiplexing gateways can carry a
+// user discriminator even when account affinity is off. Like Session-Id, it
+// only splits sockets inside a principal, never grants access or changes routing.
 // Keep this local to the transport; never send an internal identity upstream.
 func scopeOpenAIWSUpgrade(req *http.Request, c *gin.Context) *http.Request {
 	scope := ""
 	if c != nil && c.Request != nil {
-		raw, _ := c.Get("api_key")
-		if key, ok := raw.(*APIKey); ok && key != nil {
+		if key := getAPIKeyFromContext(c); key != nil {
 			if principal := openAIRelayPrincipal(c.Request.Context(), key.UserID, key.ID); principal != "" {
-				scope = principal + "|" + c.GetHeader("Session-Id")
+				encoded, _ := json.Marshal([]string{principal, c.GetHeader("Session-Id"), c.GetHeader(AccountAffinityHeader)})
+				digest := sha256.Sum256(encoded)
+				scope = fmt.Sprintf("%x", digest)
 			}
 		}
 	}
