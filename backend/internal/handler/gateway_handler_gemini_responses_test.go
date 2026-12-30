@@ -95,7 +95,7 @@ func TestGatewayHandlerResponses_RoutesGeminiGroupNativelyWithPreviousResponseID
 	groupRepo := &groupMapRepo{fakeGroupRepo: &fakeGroupRepo{}, groups: map[int64]*service.Group{groupID: group}}
 	snapshot := service.NewSchedulerSnapshotService(schedulerCache, nil, nil, nil, nil)
 	gatewayService := service.NewGatewayService(
-		nil, groupRepo, nil, nil, nil, nil, nil, nil, nil,
+		nil, groupRepo, nil, nil, nil, nil, nil, nil, cfg,
 		snapshot,
 		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
 	)
