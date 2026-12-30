@@ -1345,6 +1345,10 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 			return nil, transportErr
 		}
 
+		if rejected := agyAdmissionError(c, account, resp, action); rejected != nil {
+			return nil, rejected
+		}
+
 		if action != "countTokens" {
 			if paymentErr := s.geminiPaymentFailover(ctx, c, account, resp, mappedModel); paymentErr != nil {
 				return nil, paymentErr
@@ -1604,12 +1608,22 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 	var firstTokenMs *int
 	clientDisconnect := false
 	streamFinished := false
+	streamCut := false
 
 	if stream {
 		evidence := newAGYNativeEvidence(c, account, resp, action, body)
-		streamRes, err := s.handleNativeStreamingResponseObserved(c, resp, startTime, isOAuth, account, requestID, evidence)
+		// AGY issues its own audit header on SSE. Use it only in the
+		// stream diagnostics, never as the client or billing identity.
+		opsID := requestID
+		if turn := agyOpsID(c, account, resp.Header); turn != "" {
+			opsID = turn
+		}
+		streamRes, err := s.handleNativeStreamingResponseObserved(c, resp, startTime, isOAuth, account, opsID, evidence)
 		if err != nil {
-			return nil, err
+			if !s.recordAGYStreamCut(c, account, resp.Header, streamRes, err) {
+				return nil, err
+			}
+			streamCut = true
 		}
 		usage = streamRes.usage
 		firstTokenMs = streamRes.firstTokenMs
@@ -1650,7 +1664,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 	imageSize := normalizeOpenAIImageSizeTier(imageInputSize)
 	imageCount := resolveGeminiImageCount(c, originalModel, mappedModel)
 	// 客户端在收到结束分片前断开时只计已送达的图片。
-	if clientDisconnect && !streamFinished {
+	if (clientDisconnect || streamCut) && !streamFinished {
 		imageCount = observedGeminiImageOutputs(c)
 	}
 
@@ -3152,7 +3166,7 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponseObserved(c *g
 		}
 		if err != nil {
 			if !geminiStreamAbortedWithBillableOutput(c, err, usage) {
-				return nil, err
+				return &geminiNativeStreamResult{usage: usage, firstTokenMs: firstTokenMs, finished: finished}, err
 			}
 			clientDisconnect = true
 			logger.LegacyPrintf("service.gemini_messages_compat", "[GeminiAPI] Client disconnected during native stream (account=%d), billing collected usage: %v", account.ID, err)
