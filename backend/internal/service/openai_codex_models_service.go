@@ -2343,6 +2343,8 @@ func adjustAPIKeyCodexModelsManifest(body []byte, account *Account) ([]byte, err
 			target = "gpt-6-astra"
 		} else if base := openai.GPT63ModelID(target); base != "" {
 			target = base
+		} else if base := openai.GPT62ModelID(target); base != "" {
+			target = base
 		}
 		if _, targeted := apiKeyCodexModelsWithoutResponsesLite[target]; !targeted {
 			continue

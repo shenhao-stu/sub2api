@@ -102,7 +102,8 @@ func TestGeminiResponsesEmptyHandlerBillsObservedUsageAndRecordsOps(t *testing.T
 				require.Equal(t, 10, cmd.InputTokens)
 				require.Equal(t, 90, cmd.CacheReadTokens)
 				require.Zero(t, cmd.OutputTokens)
-				require.InDelta(t, 29e-6, cmd.BalanceCost, 1e-12)
+				// Argon fallback has separate uncached and cached input prices.
+				require.InDelta(t, 10*4e-6+90*0.2e-6, cmd.BalanceCost, 1e-12)
 				require.Len(t, usageRepo.created, 1)
 				log := <-usageRepo.created
 				require.Equal(t, 10, log.InputTokens)

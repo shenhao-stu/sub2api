@@ -94,6 +94,8 @@ func accountCodexToolCapabilities(account *Account, modelID string) map[string]j
 			target = "gpt-6-astra"
 		} else if base := openai.GPT63ModelID(target); base != "" {
 			target = base
+		} else if base := openai.GPT62ModelID(target); base != "" {
+			target = base
 		}
 		_, disabled := apiKeyCodexModelsWithoutResponsesLite[target]
 		if disabled {
