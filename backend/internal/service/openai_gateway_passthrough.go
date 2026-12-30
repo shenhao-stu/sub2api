@@ -752,7 +752,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 		return nil, err
 	}
 	applyOpenAIRelaySessionHeaders(req.Header, relayHeaders)
-	return req, nil
+	return scopeOpenAIWSUpgrade(req, c), nil
 }
 
 func stripOpenAILegacyResponsesBeta(headers http.Header) {
