@@ -116,9 +116,26 @@ func TestDedicatedAccountLeavesSharedConversationsAlone(t *testing.T) {
 	p.cache.accountID = 0
 	require.Equal(t, []int64{seatPeer}, p.servedBy(t, "7", sessionA, nextTurn), "idle for more than an hour")
 	p.cache.accountID = 0
-	require.Equal(t, []int64{seatPeer}, p.servedBy(t, "7", sessionA, firstTurn), "a helper request of the same session")
+	require.Equal(t, []int64{seatHome}, p.servedBy(t, "7", sessionA, firstTurn), "the same words with nothing answered yet")
+	p.cache.accountID = 0
+	require.Equal(t, []int64{seatPeer}, p.servedBy(t, "7", sessionA, nextTurn), "which does not make the shared history its own")
 	p.cache.accountID = 0
 	require.Equal(t, []int64{seatHome}, p.servedBy(t, "7", sessionB, firstTurn), "a new session still goes first to the dedicated account")
+}
+
+// A client sends some helper requests over and over with the same opening, each
+// without any earlier answer. One failure must not keep all later ones away.
+func TestRepeatedHelperReturnsAfterAFailover(t *testing.T) {
+	p := newOwnSessionPool(t)
+	require.Equal(t, []int64{seatHome}, p.servedBy(t, "7", sessionA, agentTurn))
+	p.answer(seatHome, nil, seatReply{status: 502, body: seatLinkError})
+	rec := p.turn(t, "/v1/messages", "7", sessionA, agentTurn)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, seatPeer, p.upstream.seen[len(p.upstream.seen)-1])
+	p.answer(seatHome, nil, seatReply{status: 200, body: seatOK})
+	require.Equal(t, []int64{seatHome}, p.servedBy(t, "7", sessionA, agentTurn), "the next one")
+	require.Equal(t, []int64{seatPeer}, p.servedBy(t, "7", sessionA, agentNext), "history the shared account may have written")
+	require.Equal(t, []int64{seatHome}, p.servedBy(t, "7", sessionA, agentTurn), "and every later one")
 }
 
 func TestDedicatedAccountIsNoFailoverForSharedConversations(t *testing.T) {

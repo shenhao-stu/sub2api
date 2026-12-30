@@ -115,7 +115,9 @@ func (a *Account) ownSessionsOnly() bool {
 
 // acceptsConversation reports whether the account may see this request's
 // history: always, unless it is limited to conversations it starts or answered
-// last. Without knowledge of the history such an account stays out.
+// last. Without knowledge of the history such an account stays out. A request
+// without an earlier answer has no history, whoever answered the same words
+// before: clients repeat helper requests with one opening all session long.
 func (a *Account) acceptsConversation(ctx context.Context) bool {
 	if !a.ownSessionsOnly() {
 		return true
@@ -124,10 +126,7 @@ func (a *Account) acceptsConversation(ctx context.Context) bool {
 	if owner == nil {
 		return false
 	}
-	if owner.accountID > 0 {
-		return owner.accountID == a.ID
-	}
-	return !owner.started
+	return !owner.started || owner.accountID == a.ID
 }
 
 // dedicatedAccount returns the account limited to its own conversations that may
