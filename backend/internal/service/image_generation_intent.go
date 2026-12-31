@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"strings"
 
 	"github.com/tidwall/gjson"
@@ -17,6 +18,15 @@ const (
 
 func isOpenAIResponsesLiteHeader(value string) bool {
 	return strings.EqualFold(strings.TrimSpace(value), "true")
+}
+
+// Read only the Codex Lite switch from a validated Responses payload.
+func hasCodexLiteMarker(body []byte) bool {
+	if !bytes.Contains(body, []byte(responsesLiteWSMetadataKey)) {
+		return false
+	}
+	v := gjson.GetBytes(body, "client_metadata."+responsesLiteWSMetadataKey)
+	return v.Type == gjson.String && isOpenAIResponsesLiteHeader(v.Str)
 }
 
 func isOpenAIResponsesLiteWebSocketPayload(body []byte) bool {

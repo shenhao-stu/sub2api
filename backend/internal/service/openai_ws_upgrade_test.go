@@ -19,6 +19,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -777,4 +778,85 @@ func TestOpenAIWSUpgradeMultiplexedKeyDoesNotJoinCallers(t *testing.T) {
 		require.NotEqual(t, first, key("1002"))
 		require.NotEqual(t, first, key(""))
 	}
+}
+
+// Native tool carriers are executable schemas, not messages. A null default
+// and an empty array can both be meaningful to the client.
+func TestOpenAIWSUpgradeNativeToolSchemaChanges(t *testing.T) {
+	p := newWSUpgradeProvider(t)
+	svc, account := newWSUpgradeService(), p.account(map[string]any{OpenAIWSUpgradeMinBytesExtraKey: 1})
+	const declaration = `{"type":"additional_tools","role":"developer","id":"at_fixture","tools":[{"type":"namespace","name":"computer_use","tools":[{"type":"function","name":"js","parameters":{"type":"object","properties":{"arg":{"type":["null","string"],"default":null}},"required":[]}}]}]}`
+	for _, field := range []string{`,"required":[]`, `,"default":null`} {
+		session := "test" + fmt.Sprint(len(field))
+		input := []string{declaration, wsUpgradeUser("one")}
+		for turn := 1; turn <= 3; turn++ {
+			if turn == 3 {
+				input[0] = strings.Replace(declaration, field, "", 1)
+			}
+			_, _, err := wsUpgradeForward(t, svc, account, wsUpgradeBody(session, true, input...))
+			require.NoError(t, err)
+			frames := p.received()
+			last := frames[len(frames)-1]
+			if turn == 2 {
+				require.True(t, gjson.GetBytes(last, "previous_response_id").Exists())
+				require.Equal(t, int64(1), gjson.GetBytes(last, "input.#").Int())
+			} else {
+				require.False(t, gjson.GetBytes(last, "previous_response_id").Exists(), field)
+				require.JSONEq(t, input[0], gjson.GetBytes(last, "input.0").Raw)
+			}
+			input = append(input, wsUpgradeEcho(len(frames)), wsUpgradeUser("next"))
+		}
+	}
+}
+
+func TestOpenAIWSUpgradeNativeToolAddress(t *testing.T) {
+	const decl = `{"type":"additional_tools","role":"developer","id":"native","tools":[{"name":"multi_agent","type":"namespace","tools":[{"type":"function","name":"list_agents","parameters":{"type":"object","properties":{}}}]}]}`
+	b := []byte(`{"model":"gpt-6.3-astra","input":[` + decl + `,{"type":"function_call","name":"list_agents","namespace":"multi_agent","call_id":"call_1","arguments":"{}"}]}`)
+	clean, changed, err := normalizeOpenAIResponsesLiteAPIKeyPayload(b)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Equal(t, "all_turns", gjson.GetBytes(clean, "reasoning.context").Str)
+	require.Equal(t, "false", gjson.GetBytes(clean, "parallel_tool_calls").Raw)
+	assert.Equal(t, decl, gjson.GetBytes(clean, "input.0").Raw)
+	_, _, retry, err := removeOpenAIResponsesRejectedNamespaceAtIndex(b, 1)
+	require.NoError(t, err)
+	require.False(t, retry, "retry must not change the tool address")
+}
+
+func TestOpenAIWSUpgradeNativeControlTurns(t *testing.T) {
+	const usage = `{"response":{"usage":{"output_tokens_details":{"reasoning_tokens":0}}}}`
+	const out = `{"type":"function_call_output","call_id":"call_b","output":"ok"}`
+	for _, test := range []struct {
+		label, item, usage string
+		want               int
+	}{
+		{"repeat", out, usage, 4}, {"missing", out, "{}", 0}, {"positive", out, strings.Replace(usage, ":0", ":9", 1), 0}, {"new message", wsUpgradeUser("poll"), usage, 1},
+	} {
+		t.Run(test.label, func(t *testing.T) {
+			s := &openAIWSUpgradeSession{quietToolTurns: 3, items: make([][32]byte, 1), responseID: "parent", lastID: "new"}
+			b := &openAIWSUpgradeBody{sess: s, turn: &openAIWSUpgradeTurn{items: make([][32]byte, 2), input: []json.RawMessage{nil, json.RawMessage(test.item)}}, quietTool: true}
+			b.trackControlTurns([]byte(test.usage))
+			require.Equal(t, test.want, s.quietToolTurns)
+		})
+	}
+	for _, name := range []string{"sleep", "list_agents", "js", "exec"} {
+		require.Equal(t, name != "exec", isWSControlCall(gjson.Parse(`{"type":"function_call","name":"`+name+`"}`)))
+	}
+}
+func TestOpenAIWSUpgradeNativeLiteIsolation(t *testing.T) {
+	var keys []string
+	for _, lite := range []bool{false, true} {
+		req, err := http.NewRequest("POST", "https://test.invalid/v1/responses", strings.NewReader(`{"input":[],"prompt_cache_key":"fixture","client_metadata":{"safe":"unchanged"}}`))
+		require.NoError(t, err)
+		req = req.WithContext(context.WithValue(req.Context(), openAIWSUpgradeScopeKey{}, "test"))
+		if lite {
+			req.Header.Set(responsesLiteHeader, "true")
+		}
+		turn, err := newOpenAIWSUpgradeTurn(req, 12, "")
+		require.NoError(t, err)
+		keys = append(keys, turn.key)
+		require.Equal(t, lite, gjson.GetBytes(turn.fields["client_metadata"], responsesLiteWSMetadataKey).Exists())
+		require.Equal(t, "unchanged", gjson.GetBytes(turn.fields["client_metadata"], "safe").Str)
+	}
+	require.NotEqual(t, keys[0], keys[1])
 }
