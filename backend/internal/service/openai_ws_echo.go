@@ -46,7 +46,11 @@ func (w *wsOmitted) add(pos int, v gjson.Result) {
 	if obj["summary"] == nil {
 		obj["summary"] = []any{}
 	}
-	if obj["content"] == nil {
+	// Getoken's responsesWSHistoryItem omits an empty reasoning content
+	// array. Only this representation is equivalent to absent. Keep every
+	// non-empty field, encrypted value, metadata and ordering constraint.
+	content, array := obj["content"].([]any)
+	if obj["content"] == nil || (array && len(content) == 0) {
 		delete(obj, "content")
 	}
 	item, err := digestOpenAIWSUpgradeJSON(obj)
@@ -151,4 +155,27 @@ func (t *openAIWSUpgradeTurn) prefixLen(s *openAIWSUpgradeSession) int {
 		return -1
 	}
 	return n + len(alt.visible)
+}
+
+// Fixed diagnostics only. No identifiers, item digests or matched state.
+func (t *openAIWSUpgradeTurn) echoPath(s *openAIWSUpgradeSession, incremental bool) string {
+	if s == nil || s.responseID == "" {
+		return "cold"
+	}
+	if t.omitted.invalid || s.omitted.invalid {
+		return "ambiguous"
+	}
+	if t.omitted == s.omitted {
+		return "unchanged"
+	}
+	if incremental {
+		return "continued"
+	}
+	if s.bridge == nil {
+		return "no_match_candidate"
+	}
+	if t.omitted != s.bridge.expected {
+		return "state_changed"
+	}
+	return "history_changed"
 }

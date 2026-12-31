@@ -270,7 +270,7 @@ func (s *OpenAIGatewayService) openAIWSUpgradeRoundTrip(req *http.Request, proxy
 			"sent_bytes", len(frame), "incremental", incremental, "connection_reused", reused, "changed", turn.changed(sess),
 			"first_event_ms", time.Since(started).Milliseconds(), "request_ref", turn.ref,
 			"prep_ms", started.Sub(parseStart).Milliseconds(), "checkout_ms", checked.Sub(started).Milliseconds(),
-			"send_ms", sent.Sub(checked).Milliseconds(), "upstream_wait_ms", time.Since(sent).Milliseconds(), "memo_items", turn.memoItems, "state_continued", incremental && turn.omitted != sess.omitted)
+			"send_ms", sent.Sub(checked).Milliseconds(), "upstream_wait_ms", time.Since(sent).Milliseconds(), "memo_items", turn.memoItems, "state_continued", incremental && turn.omitted != sess.omitted, "echo_path", turn.echoPath(sess, incremental))
 		// The session is exclusively owned until release. Only a completed
 		// branch with a usable response ID can supply a prefix on a later turn.
 		sess.prefix = turn.prefix
