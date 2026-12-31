@@ -833,14 +833,16 @@ func TestOpenAIWSUpgradeNativeControlTurns(t *testing.T) {
 		{"repeat", out, usage, 4}, {"missing", out, "{}", 0}, {"positive", out, strings.Replace(usage, ":0", ":9", 1), 0}, {"new message", wsUpgradeUser("poll"), usage, 1},
 	} {
 		t.Run(test.label, func(t *testing.T) {
-			s := &openAIWSUpgradeSession{quietToolTurns: 3, items: make([][32]byte, 1), responseID: "parent", lastID: "new"}
-			b := &openAIWSUpgradeBody{sess: s, turn: &openAIWSUpgradeTurn{items: make([][32]byte, 2), input: []json.RawMessage{nil, json.RawMessage(test.item)}}, quietTool: true}
+			var a wsTurnShape
+			a.add(gjson.Parse(`{"type":"function_call","name":"sleep","arguments":"{}","call_id":"call_b"}`))
+			s := &openAIWSUpgradeSession{evidence: wsTurnEvidence{call: a.call, streak: 3}, items: make([][32]byte, 1), responseID: "parent", lastID: "new"}
+			b := &openAIWSUpgradeBody{sess: s, turn: &openAIWSUpgradeTurn{items: make([][32]byte, 2), input: []json.RawMessage{nil, json.RawMessage(test.item)}}, shape: a, doneCount: 1}
 			b.trackControlTurns([]byte(test.usage))
-			require.Equal(t, test.want, s.quietToolTurns)
+			require.Equal(t, test.want, s.evidence.streak)
 		})
 	}
 	for _, name := range []string{"sleep", "list_agents", "js", "exec"} {
-		require.Equal(t, name != "exec", isWSControlCall(gjson.Parse(`{"type":"function_call","name":"`+name+`"}`)))
+		require.Equal(t, name != "exec", wsToolKind(gjson.Parse(`{"type":"function_call","name":"`+name+`"}`)) != "other")
 	}
 }
 func TestOpenAIWSUpgradeNativeLiteIsolation(t *testing.T) {
