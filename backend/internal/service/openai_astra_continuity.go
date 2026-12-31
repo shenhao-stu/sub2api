@@ -63,7 +63,11 @@ func scopeOpenAIResponsesTransport(req *http.Request, c *gin.Context, account *A
 	if len(thread) > 1 || len(c.Request.Header.Values("Session-Id")) > 1 {
 		return req
 	}
-	partition, _ := json.Marshal([]string{scope, policy, c.GetHeader("Thread-Id")})
+	// Some clients supply a thread solely in client_metadata. Its value
+	// can only subdivide an existing authenticated scope. Do not include
+	// per-turn IDs or window IDs, which would defeat legitimate increments.
+	metaThread := parseRawJSONView(body).Get("client_metadata.thread_id")
+	partition, _ := json.Marshal([]string{scope, policy, c.GetHeader("Thread-Id"), metaThread.Str})
 	digest := sha256.Sum256(partition)
 	ctx := context.WithValue(req.Context(), openAIWSUpgradeScopeKey{}, fmt.Sprintf("%x", digest[:]))
 	return req.WithContext(context.WithValue(ctx, astraPersistentWSKey{}, true))
