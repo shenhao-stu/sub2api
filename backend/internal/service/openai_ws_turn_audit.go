@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"strconv"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/tidwall/gjson"
@@ -143,7 +144,8 @@ func (b *openAIWSUpgradeBody) trackControlTurns(data []byte) {
 	ok := !b.opaque && s.lastID != "" && t.items != nil && b.doneCount > 0
 	paired, sameArgs, sameResult := false, false, false
 	var result [32]byte
-	if ok && n >= 0 && prev.call.id != ([32]byte{}) && len(t.input) == n+1 && len(t.input[n]) <= 32<<10 && t.extends(s) {
+	tick := ok && n >= 0 && len(t.input) == n+2 && wsClientClock(t.input[n+1])
+	if ok && n >= 0 && prev.call.id != ([32]byte{}) && (len(t.input) == n+1 || tick) && len(t.input[n]) <= 32<<10 && t.extends(s) {
 		out := gjson.ParseBytes(t.input[n])
 		paired = wsMatchesResult(out, prev.call)
 		if paired {
@@ -178,7 +180,7 @@ func (b *openAIWSUpgradeBody) trackControlTurns(data []byte) {
 	ref := b.turn.ref
 	slog.Info("openai_ws_turn_shape", "account_id", s.accountID, "request_ref", ref,
 		"tool", a.call.kind, "calls", a.calls, "thought_items", a.thoughts, "other_items", a.other,
-		"paired", paired, "same_args", sameArgs, "same_result", sameResult, "streak", count, "control_run", s.evidence.controls, "trackable", ok,
+		"paired", paired, "clock_tail", tick && paired, "same_args", sameArgs, "same_result", sameResult, "streak", count, "control_run", s.evidence.controls, "trackable", ok,
 		"input_tokens", wsUsageInt(usage.Get("input_tokens")), "cached_tokens", wsUsageInt(usage.Get("input_tokens_details.cached_tokens")),
 		"output_tokens", wsUsageInt(usage.Get("output_tokens")), "reasoning_tokens", r)
 }
@@ -201,7 +203,14 @@ func wsInspectHistory(input []json.RawMessage) wsHistoryRun {
 		start--
 		remaining -= len(input[start])
 	}
+	allowTick := false
 	for _, raw := range input[start:] {
+		if allowTick {
+			allowTick = false
+			if wsClientClock(raw) {
+				continue
+			}
+		}
 		if len(raw) > 32<<10 {
 			run, pending = wsHistoryRun{}, wsToolMark{}
 			continue
@@ -238,6 +247,7 @@ func wsInspectHistory(input []json.RawMessage) wsHistoryRun {
 					}
 				}
 				run.pairs++
+				allowTick = true
 				if run.pairs >= best.pairs {
 					best = run
 				}
@@ -256,4 +266,47 @@ func wsMatchesResult(out gjson.Result, call wsToolMark) bool {
 		typ = "custom_tool_call_output"
 	}
 	return out.Get("type").Str == typ && out.Get("output").Type != gjson.Null && wsMark(out.Get("call_id"), true) == call.id
+}
+
+// Only the native, plain UTC tick immediately following a matched result
+// is transparent to audit pairing. Never remove it from a frame or use this
+// check to select an upstream, accept a prefix or reject a request.
+func wsClientClock(raw json.RawMessage) bool {
+	if len(raw) > 1024 {
+		return false
+	}
+	v := gjson.ParseBytes(raw)
+	if v.Get("type").Str != "message" || v.Get("role").Str != "developer" || hasDuplicateJSONObjectKeys(v) {
+		return false
+	}
+	valid := true
+	v.ForEach(func(k, val gjson.Result) bool {
+		switch k.Str {
+		case "id":
+			valid = val.Type == gjson.String
+		case "type", "content", "role":
+		default:
+			valid = false
+		}
+		return valid
+	})
+	parts := v.Get("content")
+	if !valid || !parts.IsArray() || parts.Get("#").Int() != 1 {
+		return false
+	}
+	item := parts.Get("0")
+	if item.Get("type").Str != "input_text" || !item.IsObject() || hasDuplicateJSONObjectKeys(item) {
+		return false
+	}
+	item.ForEach(func(k, val gjson.Result) bool {
+		valid = (k.Str == "type" || k.Str == "text") && val.Type == gjson.String
+		return valid
+	})
+	const layout = "<current_time_reminder>It is 2006-01-02 15:04:05 UTC.</current_time_reminder>"
+	s := item.Get("text").Str
+	if !valid || len(s) != len(layout) {
+		return false
+	}
+	ts, err := time.Parse(layout, s)
+	return err == nil && ts.Format(layout) == s
 }
