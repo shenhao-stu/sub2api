@@ -20,29 +20,41 @@ type wsHistoryPrefix struct {
 	items [][sha256.Size]byte
 }
 
-func (u *openAIWSUpgrader) latestHistory(key string) *wsHistoryPrefix {
+// Snapshot only immutable pointers, never the session or the original bytes.
+// An active branch may install a new prefix outside the lock. Check busy first.
+// The pool bounds the number of siblings, and eviction cannot mutate a memo.
+func (u *openAIWSUpgrader) historyCandidates(key string) (rows [openAIWSUpgradeMaxPerKey]*wsHistoryPrefix, count int) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	now := time.Now()
-	var newest *openAIWSUpgradeSession
+	var newest time.Time
 	for _, s := range u.sessions[key] {
-		if s.busy || s.responseID == "" || s.prefix == nil ||
+		if s.busy || s.probe != nil || s.key != key || s.responseID == "" || s.prefix == nil ||
 			now.Sub(s.lastUsed) >= openAIWSUpgradeIdleTTL || now.Sub(s.createdAt) >= openAIWSUpgradeMaxAge {
 			continue
 		}
-		if newest == nil || s.lastUsed.After(newest.lastUsed) {
-			newest = s
+		// Keep the newest eligible entry first for the single-branch lookup.
+		rows[count] = s.prefix
+		if count == 0 || s.lastUsed.After(newest) {
+			rows[0], rows[count] = rows[count], rows[0]
+			newest = s.lastUsed
+		}
+		count++
+		if count == len(rows) {
+			break
 		}
 	}
-	if newest == nil {
-		return nil
-	}
-	return newest.prefix
+	return rows, count
 }
 
-// Length framing makes the byte comparison unambiguous. Hash once,
-// checking for the previous input at its exact item boundary. A miss
-// falls back to the same decoder as a cold turn, including invalid items.
+func (u *openAIWSUpgrader) latestHistory(key string) *wsHistoryPrefix {
+	rows, _ := u.historyCandidates(key)
+	return rows[0]
+}
+
+// Length framing makes the byte comparison unambiguous. Hash the input once,
+// testing all eligible branches at their exact item boundaries. A miss falls
+// back to the same decoder as a cold turn, including invalid items.
 func (u *openAIWSUpgrader) reuseHistory(t *openAIWSUpgradeTurn, dst [][sha256.Size]byte) (*wsHistoryPrefix, int) {
 	if u == nil || t.key == "" || len(t.fields["input"]) < wsHistoryMinBytes {
 		return nil, 0
@@ -55,22 +67,41 @@ func (u *openAIWSUpgrader) reuseHistory(t *openAIWSUpgradeTurn, dst [][sha256.Si
 	if sz < wsHistoryMinBytes {
 		return nil, 0
 	}
-	prev := u.latestHistory(t.key)
+	rows, count := u.historyCandidates(t.key)
+	// Sort this small stack array outside the lock. Equal lengths share one
+	// Sum, and only the longest exact hit needs to be copied.
+	for i := 1; i < count; i++ {
+		for j := i; j > 0 && len(rows[j].items) < len(rows[j-1].items); j-- {
+			rows[j], rows[j-1] = rows[j-1], rows[j]
+		}
+	}
+	var match *wsHistoryPrefix
 	h := sha256.New()
 	var size [8]byte
 	var rawHash [sha256.Size]byte
-	start := 0
+	next := 0
+	for next < count && len(rows[next].items) == 0 {
+		next++
+	}
 	for i, raw := range input {
 		binary.LittleEndian.PutUint64(size[:], uint64(len(raw)))
 		h.Write(size[:])
 		h.Write(raw)
-		if prev != nil && i+1 == len(prev.items) {
-			h.Sum(rawHash[:0])
-			if rawHash == prev.raw {
-				start = copy(dst, prev.items)
+		if next == count || i+1 != len(rows[next].items) {
+			continue
+		}
+		h.Sum(rawHash[:0])
+		for next < count && len(rows[next].items) == i+1 {
+			if rawHash == rows[next].raw {
+				match = rows[next]
 			}
+			next++
 		}
 	}
 	h.Sum(rawHash[:0])
+	start := 0
+	if match != nil {
+		start = copy(dst, match.items)
+	}
 	return &wsHistoryPrefix{raw: rawHash}, start
 }

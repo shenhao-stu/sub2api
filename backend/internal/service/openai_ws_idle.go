@@ -15,12 +15,20 @@ const wsToolPingEvery = 85 * time.Second
 
 func (b *openAIWSUpgradeBody) keepToolTransport(data []byte) bool {
 	s := b.sess
-	if !b.direct || b.shape.calls == 0 || b.opaque || s.key == "" || s.responseID == "" || s.prefix == nil || s.omitted.invalid || gjson.ParseBytes(b.turn.fields["model"]).Str != "gpt-6.3-astra" {
+	if !b.direct || b.shape.calls == 0 || b.opaque || s.key == "" || s.responseID == "" || s.omitted.invalid || gjson.ParseBytes(b.turn.fields["model"]).Str != "gpt-6.3-astra" {
 		return false
 	}
 	r := gjson.GetBytes(data, "response")
 	n := r.Get("usage.input_tokens")
-	return r.Get("status").Str == "completed" && n.Type == gjson.Number && n.Int() >= 128000
+	if r.Get("status").Str != "completed" || n.Type != gjson.Number || n.Int() <= 0 {
+		return false
+	}
+	// A scoped short tool turn can have a valid parent even when the
+	// local canonicalization memo is too small to be worthwhile. Keep only
+	// a completed single tool turn eligible for the existing bounded Ping.
+	// Neither a control frame nor its Pong extends the idle or age limit.
+	return (s.prefix != nil && n.Int() >= 128000) ||
+		(b.turn.scopedAstra && b.shape.calls == 1 && len(s.items) > 0 && !b.turn.omitted.invalid)
 }
 
 func (u *openAIWSUpgrader) armIdleLocked(s *openAIWSUpgradeSession) {

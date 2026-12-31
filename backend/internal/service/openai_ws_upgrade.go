@@ -102,6 +102,7 @@ type openAIWSUpgradeSession struct {
 	lastID     string // also remembered when explicit state prevents automatic increments
 	options    openAIWSUpgradeMembers
 	items      [][sha256.Size]byte // the last request's input, then its answer
+	lastTurn   astraTurnSummary    // observation only, never used to choose a branch
 	evidence   wsTurnEvidence      // observation only, never changes admission or billing
 	answer     []openAIWSUpgradeMembers
 }
@@ -288,7 +289,7 @@ func (s *OpenAIGatewayService) openAIWSUpgradeRoundTrip(req *http.Request, proxy
 		// The session is exclusively owned until release. Only a completed
 		// branch with a usable response ID can supply a prefix on a later turn.
 		sess.prefix = turn.prefix
-		body := &openAIWSUpgradeBody{direct: account.getExtraInt(OpenAIWSUpgradeMinBytesExtraKey) > 0, timing: wsTurnTiming{sent: sent}, ctx: ctx, upgrader: u, sess: sess, turn: turn, closed: make(chan struct{})}
+		body := &openAIWSUpgradeBody{incremental: incremental, direct: account.getExtraInt(OpenAIWSUpgradeMinBytesExtraKey) > 0, timing: wsTurnTiming{sent: sent}, ctx: ctx, upgrader: u, sess: sess, turn: turn, closed: make(chan struct{})}
 		body.timing.observe(first, eventType, arrived)
 		body.accept(first, eventType)
 		header := openAIWSUpgradeResponseHeader(handshake)
@@ -504,16 +505,17 @@ func (sess *openAIWSUpgradeSession) next(ctx context.Context, closed <-chan stru
 }
 
 type openAIWSUpgradeTurn struct {
-	omitted   wsOmitted
-	ref       string
-	memoItems int
-	prefix    *wsHistoryPrefix
-	parent    string // explicit state must never be attached to a sibling branch
-	key       string
-	fields    map[string]json.RawMessage
-	input     []json.RawMessage
-	options   openAIWSUpgradeMembers
-	items     [][sha256.Size]byte // nil: this request can neither use nor seed increments
+	omitted     wsOmitted
+	ref         string
+	scopedAstra bool
+	memoItems   int
+	prefix      *wsHistoryPrefix
+	parent      string // explicit state must never be attached to a sibling branch
+	key         string
+	fields      map[string]json.RawMessage
+	input       []json.RawMessage
+	options     openAIWSUpgradeMembers
+	items       [][sha256.Size]byte // nil: this request can neither use nor seed increments
 }
 
 // openAIWSUpgradeVolatileFields do not shape the model context, or are written
@@ -547,7 +549,7 @@ func (u *openAIWSUpgrader) parseUpgradeTurn(req *http.Request, accountID int64, 
 		return nil, err
 	}
 	defer func() { _ = reader.Close() }()
-	turn := &openAIWSUpgradeTurn{}
+	turn := &openAIWSUpgradeTurn{scopedAstra: astraPersistentWS(req)}
 	turn.omitted, _ = req.Context().Value(wsOmittedKey{}).(wsOmitted)
 	turn.ref, _ = req.Context().Value(wsTurnRefKey{}).(string)
 	if err := json.NewDecoder(reader).Decode(&turn.fields); err != nil {
@@ -873,6 +875,7 @@ func (t *openAIWSUpgradeTurn) frame(sess *openAIWSUpgradeSession) (frame []byte,
 
 // openAIWSUpgradeBody renders one WebSocket turn as an SSE stream.
 type openAIWSUpgradeBody struct {
+	incremental   bool
 	direct        bool
 	timing        wsTurnTiming
 	hasLocalState bool
@@ -965,6 +968,9 @@ func (b *openAIWSUpgradeBody) accept(data []byte, eventType string) {
 		b.sess.warm = b.keepToolTransport(data)
 		b.end(true)
 	case eventType == "error" || isOpenAIWSTerminalEvent(eventType):
+		if b.turn.scopedAstra && eventType == "response.incomplete" {
+			slog.Info("openai_ws_astra_incomplete", "request_ref", b.turn.ref, "account_id", b.sess.accountID, "interrupted", astraInterrupted(data), "has_1ms", b.shape.hasShortSleep)
+		}
 		b.ended = true
 		b.end(false)
 	}

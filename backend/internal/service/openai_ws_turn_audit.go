@@ -35,6 +35,7 @@ type wsToolMark struct {
 type wsTurnShape struct {
 	call                   wsToolMark
 	calls, thoughts, other int
+	hasShortSleep          bool
 }
 type wsTurnEvidence struct {
 	call     wsToolMark
@@ -103,6 +104,10 @@ func (a *wsTurnShape) add(item gjson.Result) {
 		a.thoughts++
 	case "function_call", "custom_tool_call":
 		a.calls++
+		kind := wsToolKind(item)
+		if kind == "sleep_1ms" {
+			a.hasShortSleep = true
+		}
 		if a.calls > 1 {
 			a.call = wsToolMark{kind: "multiple"}
 			return
@@ -112,7 +117,7 @@ func (a *wsTurnShape) add(item gjson.Result) {
 		if custom {
 			arg = "input"
 		}
-		a.call = wsToolMark{kind: wsToolKind(item),
+		a.call = wsToolMark{kind: kind,
 			address: sha256.Sum256([]byte(item.Get("namespace").Raw + "\x00" + item.Get("name").Raw)),
 			custom:  custom, id: wsMark(item.Get("call_id"), true), args: wsMark(item.Get(arg), false)}
 	default:
@@ -144,10 +149,12 @@ func (b *openAIWSUpgradeBody) trackControlTurns(data []byte) {
 	ok := !b.opaque && s.lastID != "" && t.items != nil && b.doneCount > 0
 	paired, sameArgs, sameResult := false, false, false
 	var result [32]byte
-	tick := ok && n >= 0 && len(t.input) == n+2 && wsClientClock(t.input[n+1])
-	if ok && n >= 0 && prev.call.id != ([32]byte{}) && (len(t.input) == n+1 || tick) && len(t.input[n]) <= 32<<10 && t.extends(s) {
+	tick := (ok || t.scopedAstra) && n >= 0 && len(t.input) == n+2 && wsClientClock(t.input[n+1])
+	inputPaired := false
+	if (ok || t.scopedAstra) && n >= 0 && prev.call.id != ([32]byte{}) && (len(t.input) == n+1 || tick) && len(t.input[n]) <= 32<<10 && t.extends(s) {
 		out := gjson.ParseBytes(t.input[n])
-		paired = wsMatchesResult(out, prev.call)
+		inputPaired = wsMatchesResult(out, prev.call)
+		paired = ok && inputPaired
 		if paired {
 			result = wsMark(out.Get("output"), false)
 			sameArgs = a.call.address == prev.call.address && a.call.kind == prev.call.kind && a.call.custom == prev.call.custom && a.call.args != ([32]byte{}) && a.call.args == prev.call.args
@@ -172,6 +179,9 @@ func (b *openAIWSUpgradeBody) trackControlTurns(data []byte) {
 				}
 			}
 		}
+	}
+	if t.scopedAstra {
+		b.auditAstraTurn(data, a, inputPaired && b.incremental, tick, ok)
 	}
 	count := s.evidence.streak
 	if count == 4 || (count > 0 && count%16 == 0) {
