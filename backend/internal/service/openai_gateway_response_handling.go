@@ -274,6 +274,8 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	eventStartsClientOutput := false
 	eventStartsTTFTOutput := false
 	eventShouldFlush := false
+	var wsFlush wsFirstDeltas
+	fromUpgradedWS := wsIsUpgradeBody(resp.Body)
 	var sendErrorEvent func(string, string)
 	handlePendingWriteError := func(err error) {
 		if firstOutputStage != nil && !firstOutputStage.closed {
@@ -767,7 +769,11 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			// 写入客户端（客户端断开后继续 drain 上游）
 			if !clientDisconnected && !failureDelivered && !suppressCurrentEvent {
 				shouldFlush := queueDrained && (clientOutputStarted || startsClientOutput)
-				if firstTokenMs == nil && startsVisibleOutput {
+				// A structural event may already have set semantic TTFT. Do not
+				// let a queued burst defer the first real delta or first tool input.
+				// As before, the write is committed only at a complete SSE boundary.
+				flushDelta := fromUpgradedWS && startsVisibleOutput && startsClientOutput && wsFlush.take(eventType, data)
+				if flushDelta || (firstTokenMs == nil && startsVisibleOutput) {
 					// 保证首个 token 事件尽快出站，避免影响 TTFT。
 					shouldFlush = true
 				}

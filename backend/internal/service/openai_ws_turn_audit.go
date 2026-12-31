@@ -182,7 +182,11 @@ func (b *openAIWSUpgradeBody) trackControlTurns(data []byte) {
 		"tool", a.call.kind, "calls", a.calls, "thought_items", a.thoughts, "other_items", a.other,
 		"paired", paired, "clock_tail", tick && paired, "same_args", sameArgs, "same_result", sameResult, "streak", count, "control_run", s.evidence.controls, "trackable", ok,
 		"input_tokens", wsUsageInt(usage.Get("input_tokens")), "cached_tokens", wsUsageInt(usage.Get("input_tokens_details.cached_tokens")),
-		"output_tokens", wsUsageInt(usage.Get("output_tokens")), "reasoning_tokens", r)
+		"output_tokens", wsUsageInt(usage.Get("output_tokens")), "reasoning_tokens", r,
+		"first_delta_kind", b.timing.category(), "wire_delta_ms", b.timing.sinceSend(b.timing.first),
+		"wire_tool_ms", b.timing.sinceSend(b.timing.tool), "wire_last_tool_ms", b.timing.sinceSend(b.timing.lastTool),
+		"wire_tool_fragments", b.timing.fragments, "wire_final_ms", b.timing.sinceSend(b.timing.finished),
+		"delta_read_queue_ms", b.timing.queueMS())
 }
 
 // A cold socket may receive a history that started before observation.
