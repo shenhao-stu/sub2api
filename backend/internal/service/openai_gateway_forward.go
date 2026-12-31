@@ -155,7 +155,10 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			body = reasoningBody
 		}
 	}
-	responsesLite := account.IsOpenAI() && isOpenAIResponsesLiteHeader(c.GetHeader(responsesLiteHeader))
+	// Getoken can terminate a client WebSocket and forward a full HTTP
+	// turn. Codex puts the per-turn Lite indicator in client_metadata.
+	responsesLite := account.IsOpenAI() && (isOpenAIResponsesLiteHeader(c.GetHeader(responsesLiteHeader)) ||
+		(account.IsOpenAIApiKey() && !isOpenAIResponsesCompactPath(c) && hasCodexLiteMarker(body)))
 	if responsesLite {
 		liteBody, changed, liteErr := normalizeOpenAIResponsesLitePayloadForAccount(body, account)
 		if liteErr != nil {
@@ -201,7 +204,8 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			account, wsDecision.Transport, passthroughEnabled, compactPath,
 		)
 		body, err = stripOpenAIResponsesInputNamespacesWithOptions(body, openAIResponsesInputNamespaceStripOptions{
-			keepToolCallNamespaces:        keepToolCallNamespaces,
+			// An incremental Lite client can refer to a declaration in a prior turn.
+			keepToolCallNamespaces:        keepToolCallNamespaces || (responsesLite && account.IsOpenAIApiKey() && !compactPath),
 			keepExternalMessageNamespaces: keepExternalMessageNamespaces,
 		})
 		if err != nil {
@@ -1740,6 +1744,9 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 	setOpenAICodexRoutingHintFromBody(req.Header, account, body)
 	logOpenAIRoutingDiagnosticsFromBody(ctx, account, "http", req.Header, body, "not_applicable")
 
+	if account.IsOpenAIApiKey() && strings.HasSuffix(req.URL.Path, "/responses") && hasCodexLiteMarker(body) {
+		req.Header.Set(responsesLiteHeader, "true")
+	}
 	if err := applyMappedGPT55LiteCompatibility(req, account, body); err != nil {
 		return nil, err
 	}

@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"fmt"
 	"net/http"
@@ -488,6 +489,11 @@ func removeOpenAIResponsesRejectedNamespaceAtIndex(body []byte, index int) ([]by
 		return nil, "", false, nil
 	}
 
+	// Never "repair" a native tool address by silently targeting a
+	// different (flat) function after a provider parameter rejection.
+	if hasCodexLiteMarker(body) || (bytes.Contains(body, []byte(`"additional_tools"`)) && hasOpenAIResponsesNamespaceToolDeclaration(body)) {
+		return nil, "", false, nil
+	}
 	namespacePath := itemPath + ".namespace"
 	if !gjson.GetBytes(body, namespacePath).Exists() {
 		return nil, "", false, nil

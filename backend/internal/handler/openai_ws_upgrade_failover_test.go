@@ -36,7 +36,7 @@ func (u *upgradeSpare) Do(req *http.Request, _ string, accountID int64, _ int) (
 	require.Equal(u.t, "gpt-6.3-astra", gjson.GetBytes(payload, "model").String())
 	require.Equal(u.t, "test", gjson.GetBytes(payload, "prompt_cache_key").String())
 	require.Equal(u.t, 132000, len(gjson.GetBytes(payload, "instructions").String()))
-	require.Equal(u.t, "synthetic-tool-output", gjson.GetBytes(payload, "input.2.output").String())
+	checkUpgradeCodexTools(u.t, payload, req.Header, false)
 	if u.failFirst && accountID == 9911 {
 		return &http.Response{StatusCode: 503, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"error":{"message":"service unavailable"}}`))}, nil
 	}
@@ -76,6 +76,7 @@ func TestResponsesUpgradeCapacityRoutesToSpare(t *testing.T) {
 					return
 				}
 				starts.Add(1)
+				checkUpgradeCodexTools(t, frame, r.Header, true)
 				if gjson.GetBytes(frame, "model").String() != "gpt-6.3-astra" {
 					t.Error("wrong model")
 				}
@@ -113,9 +114,16 @@ func TestResponsesUpgradeCapacityRoutesToSpare(t *testing.T) {
 			h := NewOpenAIGatewayHandler(gatewaySvc, service.NewConcurrencyService(nil), billingCacheSvc, service.NewAPIKeyService(nil, nil, nil, nil, nil, nil, cfg), nil, nil, nil, nil, cfg)
 			rec := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(rec)
-			body := fmt.Sprintf(`{"model":"gpt-6.3-astra","instructions":"%s","input":[{"role":"user","content":"synthetic"},{"type":"function_call","name":"get","arguments":"{}","call_id":"call_A"},{"type":"function_call_output","call_id":"call_A","output":"synthetic-tool-output"}],"stream":%t,"prompt_cache_key":"test" }`, strings.Repeat("q", 132000), tc.mode != "capacity")
+			body := fmt.Sprintf(`{"model":"gpt-6.3-astra","instructions":"%s","input":[`+upgradeCodexDeclarations+`,{"role":"user","content":"synthetic"},{"type":"function_call","namespace":"multi_agent","name":"list_agents","arguments":"{}","call_id":"call_A"},{"type":"function_call_output","call_id":"call_A","output":"synthetic-tool-output"}],"stream":%t,"prompt_cache_key":"test","reasoning":{"context":"all_turns","effort":"low"},"parallel_tool_calls":false,"client_metadata":{"ws_request_header_x_openai_internal_codex_responses_lite":"true"} }`, strings.Repeat("q", 132000), tc.mode != "capacity")
+			if tc.mode == "capacity" {
+				body = strings.Replace(body, `,"client_metadata":{"ws_request_header_x_openai_internal_codex_responses_lite":"true"}`, "", 1)
+			}
 			c.Request = httptest.NewRequest(http.MethodPost, "/openai/v1/responses", strings.NewReader(body))
 			c.Request.Header.Set("Content-Type", "application/json")
+			c.Request.Header.Set("User-Agent", "Codex Desktop/0.180.0")
+			if tc.mode != "two-spares" {
+				c.Request.Header.Set("X-OpenAI-Internal-Codex-Responses-Lite", "true")
+			}
 			c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{ID: 1803, GroupID: &groupID, UserID: 1703, User: &service.User{ID: 1703, Status: service.StatusActive}, Group: &service.Group{ID: groupID, Platform: service.PlatformOpenAI, Status: service.StatusActive}})
 			c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 1703})
 			h.Responses(c)
@@ -138,5 +146,26 @@ func TestResponsesUpgradeCapacityRoutesToSpare(t *testing.T) {
 				require.NotContains(t, rec.Body.String(), "resp_healthy")
 			}
 		})
+	}
+}
+
+const upgradeCodexDeclarations = `{"type":"additional_tools","role":"developer","id":"at_fixture","tools":[{"type":"namespace","name":"multi_agent","tools":[{"name":"list_agents","type":"function","parameters":{"type":"object","properties":{},"required":[]}}]},{"type":"namespace","name":"computer_use","tools":[{"name":"js","type":"function","parameters":{"type":"object","properties":{"code":{"type":"string"}}}}]}]}`
+
+func checkUpgradeCodexTools(t *testing.T, data []byte, headers http.Header, ws bool) {
+	t.Helper()
+	if !ws && headers.Get("X-OpenAI-Internal-Codex-Responses-Lite") != "true" {
+		t.Error("HTTP spare lost Lite routing signal")
+	}
+	if ws && gjson.GetBytes(data, "client_metadata.ws_request_header_x_openai_internal_codex_responses_lite").String() != "true" {
+		t.Error("lost WS Lite signal")
+	}
+	if gjson.GetBytes(data, "tools").Exists() {
+		t.Error("tool hoist")
+	}
+	if gjson.GetBytes(data, "input.2.namespace").String() != "multi_agent" || gjson.GetBytes(data, "input.3.output").String() != "synthetic-tool-output" {
+		t.Error("invalid call history")
+	}
+	if gjson.GetBytes(data, "input.0").Raw != upgradeCodexDeclarations {
+		t.Errorf("declarations changed %s", gjson.GetBytes(data, "input.0").Raw)
 	}
 }

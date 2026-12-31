@@ -20,6 +20,7 @@ import (
 	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 // Some Responses providers answer large HTTP requests with 426 and accept them
@@ -89,11 +90,12 @@ type openAIWSUpgradeSession struct {
 	lastUsed time.Time
 	idle     *time.Timer
 
-	responseID string
-	lastID     string // also remembered when explicit state prevents automatic increments
-	options    openAIWSUpgradeMembers
-	items      [][sha256.Size]byte // the last request's input, then its answer
-	answer     []openAIWSUpgradeMembers
+	responseID     string
+	lastID         string // also remembered when explicit state prevents automatic increments
+	options        openAIWSUpgradeMembers
+	items          [][sha256.Size]byte // the last request's input, then its answer
+	quietToolTurns int                 // observation only, never changes admission or billing
+	answer         []openAIWSUpgradeMembers
 }
 
 // openAIWSUpgradeMembers holds the digest of every member of a JSON object.
@@ -515,6 +517,25 @@ func newOpenAIWSUpgradeTurn(req *http.Request, accountID int64, route string) (*
 		return nil, errors.New("invalid Responses object")
 	}
 	turn.fields["type"], turn.fields["stream"] = json.RawMessage(`"response.create"`), json.RawMessage(`true`)
+	// The socket handshake is shared by multiple turns. Mirror only the
+	// known capability, never client-supplied virtual headers or identities.
+	lite := isOpenAIResponsesLiteHeader(req.Header.Get(responsesLiteHeader))
+	if lite {
+		meta := turn.fields["client_metadata"]
+		if len(meta) == 0 || gjson.ParseBytes(meta).Type == gjson.Null {
+			meta = json.RawMessage(`{}`)
+		}
+		if !gjson.ParseBytes(meta).IsObject() {
+			return nil, errors.New("invalid Responses client_metadata")
+		}
+		if !gjson.GetBytes(meta, responsesLiteWSMetadataKey).Exists() {
+			patched, err := sjson.SetBytes(meta, responsesLiteWSMetadataKey, "true")
+			if err != nil {
+				return nil, err
+			}
+			turn.fields["client_metadata"] = patched
+		}
+	}
 	var conversation string
 	_ = json.Unmarshal(turn.fields["prompt_cache_key"], &conversation)
 	if conversation == "" {
@@ -529,7 +550,7 @@ func newOpenAIWSUpgradeTurn(req *http.Request, accountID int64, route string) (*
 	if scope == "" {
 		return turn, nil
 	}
-	encoded, _ := json.Marshal([]string{req.URL.String(), req.Header.Get("Authorization"), req.Header.Get("Session_id"), conversation, scope, route})
+	encoded, _ := json.Marshal([]string{req.URL.String(), req.Header.Get("Authorization"), req.Header.Get("Session_id"), conversation, scope, route, strconv.FormatBool(lite)})
 	identity := sha256.Sum256(encoded)
 	turn.key = strconv.FormatInt(accountID, 10) + "|" + string(identity[:])
 	_ = json.Unmarshal(turn.fields["previous_response_id"], &turn.parent)
@@ -687,6 +708,11 @@ func decodeOpenAIWSUpgradeItem(raw []byte) (map[string]any, error) {
 	if item == nil {
 		return nil, errors.New("null Responses item")
 	}
+	// A declaration is opaque for prefix matching. For example, an
+	// explicit null default must not compare equal to no default.
+	if item["type"] == "additional_tools" || item["type"] == responsesConfigurationUpdate {
+		return item, nil
+	}
 	if item["type"] == nil && item["role"] != nil {
 		item["type"] = "message"
 	}
@@ -804,6 +830,7 @@ type openAIWSUpgradeBody struct {
 	outputs   [][sha256.Size]byte
 	answer    []openAIWSUpgradeMembers
 	doneCount int
+	quietTool bool
 	opaque    bool // an output item could not be identified
 	ended     bool
 	finish    sync.Once
@@ -848,6 +875,9 @@ func (b *openAIWSUpgradeBody) accept(data []byte, eventType string) {
 			break
 		}
 		b.doneCount++
+		// A lone control call may be a legitimate polling action. Record
+		// only the shape, never a client-provided name, argument or result.
+		b.quietTool = b.doneCount == 1 && isWSControlCall(raw)
 		items, err := b.turn.answered(raw.Raw)
 		b.opaque = b.opaque || err != nil
 		for _, item := range items {
@@ -857,7 +887,6 @@ func (b *openAIWSUpgradeBody) accept(data []byte, eventType string) {
 		}
 	case eventType == "response.completed":
 		b.ended = true
-		b.sess.responseID = ""
 		b.sess.lastID = gjson.GetBytes(data, "response.id").String()
 		// A final-only answer can contain output absent from the incremental
 		// event stream. Do not silently duplicate it in a later delta.
@@ -867,6 +896,8 @@ func (b *openAIWSUpgradeBody) accept(data []byte, eventType string) {
 		if status := gjson.GetBytes(data, "response.status").String(); status != "" && status != "completed" {
 			b.opaque = true
 		}
+		b.trackControlTurns(data)
+		b.sess.responseID = ""
 		b.sess.items, b.sess.answer, b.sess.options = nil, nil, nil
 		if id := b.sess.lastID; id != "" && b.turn.items != nil && !b.opaque {
 			b.sess.responseID, b.sess.options = id, b.turn.options
@@ -876,6 +907,44 @@ func (b *openAIWSUpgradeBody) accept(data []byte, eventType string) {
 	case eventType == "error" || isOpenAIWSTerminalEvent(eventType):
 		b.ended = true
 		b.end(false)
+	}
+}
+
+func isWSControlCall(item gjson.Result) bool {
+	switch item.Get("type").Str {
+	case "function_call", "custom_tool_call":
+		switch item.Get("name").Str {
+		case "sleep", "list_agents", "js":
+			return true
+		}
+	}
+	return false
+}
+
+// An identical-looking poll can be meaningful. A warning is not a reason
+// to retry, inject instructions, edit an argument, or discard a paid result.
+func (b *openAIWSUpgradeBody) trackControlTurns(data []byte) {
+	s := b.sess
+	n := len(s.items)
+	count := s.quietToolTurns
+	s.quietToolTurns = 0
+	if !b.quietTool || b.opaque || s.lastID == "" || b.turn.items == nil {
+		return
+	}
+	reasoning := gjson.GetBytes(data, "response.usage.output_tokens_details.reasoning_tokens")
+	if reasoning.Type != gjson.Number || reasoning.Raw != "0" {
+		return
+	}
+	s.quietToolTurns = 1
+	if count == 0 || len(b.turn.input) != n+1 || !b.turn.extends(s) {
+		return
+	}
+	switch gjson.GetBytes(b.turn.input[n], "type").Str {
+	case "function_call_output", "custom_tool_call_output":
+		s.quietToolTurns = count + 1
+		if s.quietToolTurns == 4 || s.quietToolTurns%16 == 0 {
+			slog.Warn("openai_ws_zero_reasoning_control_turns", "account_id", s.accountID, "turns", s.quietToolTurns)
+		}
 	}
 }
 

@@ -293,23 +293,36 @@ func normalizeOpenAIResponsesLiteToolsPayload(body []byte) ([]byte, bool, error)
 // API-key relays keep their native tool declarations and history. Lite still
 // requires all-turn reasoning even when parallel_tool_calls was already false.
 func normalizeOpenAIResponsesLiteAPIKeyPayload(body []byte) ([]byte, bool, error) {
-	var requestBody map[string]any
-	if err := decodeOpenAIJSONUseNumber(body, &requestBody); err != nil {
-		return body, false, fmt.Errorf("decode responses Lite request body: %w", err)
+	// Patch the two Lite fields in place in the JSON layout, never decode
+	// and reserialize the client's tool schemas, arguments or signed ids.
+	if !gjson.ValidBytes(body) || !gjson.ParseBytes(body).IsObject() {
+		return body, false, fmt.Errorf("invalid responses Lite request object")
 	}
-	changed, err := ensureOpenAIResponsesLiteReasoningContext(requestBody)
-	if err != nil {
-		return body, false, err
+	reasoning := gjson.GetBytes(body, "reasoning")
+	if reasoning.Type != gjson.Null && !reasoning.IsObject() {
+		return body, false, newOpenAIResponsesLiteValidationError("reasoning", "responses Lite requires reasoning to be an object")
 	}
-	changed, err = ensureOpenAIResponsesLiteParallelToolCalls(requestBody, changed)
-	if err != nil || !changed {
-		return body, false, err
+	parallel := gjson.GetBytes(body, "parallel_tool_calls")
+	if parallel.Exists() && parallel.Type != gjson.True && parallel.Type != gjson.False {
+		return body, false, newOpenAIResponsesLiteValidationError("parallel_tool_calls", "responses Lite requires parallel_tool_calls to be a boolean")
 	}
-	rebuilt, err := marshalOpenAIUpstreamJSON(requestBody)
-	if err != nil {
-		return body, false, fmt.Errorf("encode responses Lite request body: %w", err)
+	out := body
+	var err error
+	changed := reasoning.Get("context").Str != "all_turns"
+	if changed {
+		out, err = sjson.SetBytes(out, "reasoning.context", "all_turns")
+		if err != nil {
+			return body, false, err
+		}
 	}
-	return rebuilt, true, nil
+	if parallel.Type != gjson.False {
+		out, err = sjson.SetBytes(out, "parallel_tool_calls", false)
+		if err != nil {
+			return body, false, err
+		}
+		changed = true
+	}
+	return out, changed, nil
 }
 
 func normalizeOpenAIResponsesLitePayloadForAccount(body []byte, account *Account) ([]byte, bool, error) {
