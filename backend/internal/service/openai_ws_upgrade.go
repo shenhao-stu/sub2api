@@ -72,8 +72,9 @@ type openAIWSUpgradeLearned struct {
 }
 
 type openAIWSUpgradeFrame struct {
-	data []byte
-	err  error
+	arrived time.Time
+	data    []byte
+	err     error
 }
 
 // openAIWSUpgradeSession is owned by one turn while busy; its conversation
@@ -88,9 +89,13 @@ type openAIWSUpgradeSession struct {
 	stop      context.CancelFunc
 	createdAt time.Time
 
-	busy     bool
-	lastUsed time.Time
-	idle     *time.Timer
+	busy      bool
+	lastUsed  time.Time
+	idle      *time.Timer
+	lastPong  time.Time
+	idlePongs int
+	probe     chan struct{} // while an idle control Ping owns the socket, guarded by u.mu
+	warm      bool
 
 	prefix     *wsHistoryPrefix // immutable once published
 	responseID string
@@ -233,7 +238,7 @@ func (s *OpenAIGatewayService) openAIWSUpgradeRoundTrip(req *http.Request, proxy
 			return nil, false, err
 		}
 		sent := time.Now()
-		first, eventType, err := sess.next(ctx, nil)
+		first, eventType, arrived, err := sess.next(ctx, nil)
 		if err != nil {
 			u.release(sess, false)
 			if openAIWSUpgradeRefused(err) {
@@ -266,7 +271,11 @@ func (s *OpenAIGatewayService) openAIWSUpgradeRoundTrip(req *http.Request, proxy
 					"tool", hr.kind, "pairs", hr.pairs, "same_args_count", hr.sameArgs, "same_output_count", hr.sameResults)
 			}
 		}
-		slog.Info("openai_ws_upgrade_turn", "account_id", account.ID, "body_bytes", req.ContentLength,
+		idleMS := int64(-1)
+		if reused && !sess.lastUsed.IsZero() {
+			idleMS = checked.Sub(sess.lastUsed).Milliseconds()
+		}
+		slog.Info("openai_ws_upgrade_turn", "idle_pongs", sess.idlePongs, "idle_reuse_ms", idleMS, "account_id", account.ID, "body_bytes", req.ContentLength,
 			"sent_bytes", len(frame), "incremental", incremental, "connection_reused", reused, "changed", turn.changed(sess),
 			"first_event_ms", time.Since(started).Milliseconds(), "request_ref", turn.ref,
 			"prep_ms", started.Sub(parseStart).Milliseconds(), "checkout_ms", checked.Sub(started).Milliseconds(),
@@ -274,7 +283,8 @@ func (s *OpenAIGatewayService) openAIWSUpgradeRoundTrip(req *http.Request, proxy
 		// The session is exclusively owned until release. Only a completed
 		// branch with a usable response ID can supply a prefix on a later turn.
 		sess.prefix = turn.prefix
-		body := &openAIWSUpgradeBody{ctx: ctx, upgrader: u, sess: sess, turn: turn, closed: make(chan struct{})}
+		body := &openAIWSUpgradeBody{direct: account.getExtraInt(OpenAIWSUpgradeMinBytesExtraKey) > 0, timing: wsTurnTiming{sent: sent}, ctx: ctx, upgrader: u, sess: sess, turn: turn, closed: make(chan struct{})}
+		body.timing.observe(first, eventType, arrived)
 		body.accept(first, eventType)
 		header := openAIWSUpgradeResponseHeader(handshake)
 		header.Set("Content-Type", "text/event-stream")
@@ -317,7 +327,7 @@ func (s *OpenAIGatewayService) dialOpenAIWSUpgrade(ctx context.Context, req *htt
 		for {
 			data, err := conn.ReadMessage(readCtx)
 			select {
-			case sess.frames <- openAIWSUpgradeFrame{data, err}:
+			case sess.frames <- openAIWSUpgradeFrame{data: data, err: err, arrived: time.Now()}:
 			case <-readCtx.Done():
 				return
 			}
@@ -380,7 +390,7 @@ func (u *openAIWSUpgrader) store(sess *openAIWSUpgradeSession, key string) {
 
 func longestIdleOpenAIWSUpgradeSession(sessions []*openAIWSUpgradeSession) (oldest *openAIWSUpgradeSession) {
 	for _, sess := range sessions {
-		if !sess.busy && (oldest == nil || sess.lastUsed.Before(oldest.lastUsed)) {
+		if !sess.busy && sess.probe == nil && (oldest == nil || sess.lastUsed.Before(oldest.lastUsed)) {
 			oldest = sess
 		}
 	}
@@ -403,11 +413,23 @@ func (u *openAIWSUpgrader) removeLocked(sess *openAIWSUpgradeSession) {
 // the turn should get a connection of its own.
 func (u *openAIWSUpgrader) checkout(ctx context.Context, turn *openAIWSUpgradeTurn) *openAIWSUpgradeSession {
 	for {
+		if ctx.Err() != nil {
+			return nil
+		}
 		u.mu.Lock()
 		sess := turn.choose(u.sessions[turn.key])
 		if sess == nil {
 			u.mu.Unlock()
 			return nil
+		}
+		if wait := sess.probe; wait != nil {
+			u.mu.Unlock()
+			select {
+			case <-wait:
+				continue // reselect under lock, including the explicit parent check
+			case <-ctx.Done():
+				return nil
+			}
 		}
 		sess.busy = true
 		if sess.idle != nil {
@@ -416,7 +438,7 @@ func (u *openAIWSUpgrader) checkout(ctx context.Context, turn *openAIWSUpgradeTu
 		idleFor := time.Since(sess.lastUsed)
 		u.mu.Unlock()
 
-		alive := time.Since(sess.createdAt) < openAIWSUpgradeMaxAge
+		alive := idleFor < openAIWSUpgradeIdleTTL && time.Since(sess.createdAt) < openAIWSUpgradeMaxAge
 		for drained := false; alive && !drained; {
 			select {
 			case frame := <-sess.frames: // between turns only a close or a side-channel event can arrive
@@ -425,7 +447,7 @@ func (u *openAIWSUpgrader) checkout(ctx context.Context, turn *openAIWSUpgradeTu
 				drained = true
 			}
 		}
-		if alive && idleFor > openAIWSUpgradePingAfter {
+		if alive && idleFor > openAIWSUpgradePingAfter && time.Since(sess.lastPong) > time.Second {
 			pingCtx, cancel := context.WithTimeout(ctx, openAIWSUpgradePingTimeout)
 			alive = sess.conn.Ping(pingCtx) == nil
 			cancel()
@@ -441,7 +463,8 @@ func (u *openAIWSUpgrader) release(sess *openAIWSUpgradeSession, keep bool) {
 	u.mu.Lock()
 	if keep = keep && sess.key != ""; keep {
 		sess.busy, sess.lastUsed = false, time.Now()
-		sess.idle = time.AfterFunc(openAIWSUpgradeIdleTTL, func() { u.expire(sess) })
+		sess.lastPong, sess.idlePongs = time.Time{}, 0
+		u.armIdleLocked(sess)
 	} else {
 		u.removeLocked(sess)
 	}
@@ -451,38 +474,26 @@ func (u *openAIWSUpgrader) release(sess *openAIWSUpgradeSession, keep bool) {
 	}
 }
 
-func (u *openAIWSUpgrader) expire(sess *openAIWSUpgradeSession) {
-	u.mu.Lock()
-	expired := !sess.busy && time.Since(sess.lastUsed) >= openAIWSUpgradeIdleTTL && slices.Contains(u.sessions[sess.key], sess)
-	if expired {
-		u.removeLocked(sess)
-	}
-	u.mu.Unlock()
-	if expired {
-		closeOpenAIWSUpgradeSession(sess)
-	}
-}
-
 var errOpenAIWSUpgradeBodyClosed = errors.New("openai ws upgrade body closed")
 
 // next returns the next protocol event. codex.* side-channel events have no
 // HTTP SSE counterpart and are skipped.
-func (sess *openAIWSUpgradeSession) next(ctx context.Context, closed <-chan struct{}) ([]byte, string, error) {
+func (sess *openAIWSUpgradeSession) next(ctx context.Context, closed <-chan struct{}) ([]byte, string, time.Time, error) {
 	for {
 		select {
 		case frame := <-sess.frames:
 			if frame.err != nil {
-				return nil, "", frame.err
+				return nil, "", time.Time{}, frame.err
 			}
 			eventType := gjson.GetBytes(frame.data, "type").String()
 			if eventType == "" || strings.HasPrefix(eventType, "codex.") {
 				continue
 			}
-			return frame.data, eventType, nil
+			return frame.data, eventType, frame.arrived, nil
 		case <-ctx.Done():
-			return nil, "", ctx.Err()
+			return nil, "", time.Time{}, ctx.Err()
 		case <-closed:
-			return nil, "", errOpenAIWSUpgradeBodyClosed
+			return nil, "", time.Time{}, errOpenAIWSUpgradeBodyClosed
 		}
 	}
 }
@@ -857,6 +868,8 @@ func (t *openAIWSUpgradeTurn) frame(sess *openAIWSUpgradeSession) (frame []byte,
 
 // openAIWSUpgradeBody renders one WebSocket turn as an SSE stream.
 type openAIWSUpgradeBody struct {
+	direct        bool
+	timing        wsTurnTiming
 	hasLocalState bool
 	ctx           context.Context
 	upgrader      *openAIWSUpgrader
@@ -878,7 +891,7 @@ func (b *openAIWSUpgradeBody) Read(p []byte) (int, error) {
 		if b.ended {
 			return 0, io.EOF
 		}
-		data, eventType, err := b.sess.next(b.ctx, b.closed)
+		data, eventType, arrived, err := b.sess.next(b.ctx, b.closed)
 		if err != nil {
 			b.end(false)
 			if b.ctx.Err() == nil && !errors.Is(err, errOpenAIWSUpgradeBodyClosed) {
@@ -886,6 +899,7 @@ func (b *openAIWSUpgradeBody) Read(p []byte) (int, error) {
 			}
 			return 0, err
 		}
+		b.timing.observe(data, eventType, arrived)
 		b.accept(data, eventType)
 	}
 	n := copy(p, b.pending)
@@ -943,6 +957,7 @@ func (b *openAIWSUpgradeBody) accept(data []byte, eventType string) {
 			b.sess.bridge = b.turnBridge(data)
 			b.sess.items, b.sess.answer = append(slices.Clone(b.turn.items), b.outputs...), b.answer
 		}
+		b.sess.warm = b.keepToolTransport(data)
 		b.end(true)
 	case eventType == "error" || isOpenAIWSTerminalEvent(eventType):
 		b.ended = true
