@@ -1757,7 +1757,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 		return nil, err
 	}
 	applyOpenAIRelaySessionHeaders(req.Header, relayHeaders)
-	return scopeOpenAIWSUpgrade(req, c), nil
+	return scopeOpenAIResponsesTransport(req, c, account, body), nil
 }
 
 // codexIdentityOverrideUA 返回账号级显式配置的出站 User-Agent，供强制统一身份时作为覆写来源。
