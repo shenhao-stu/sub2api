@@ -79,6 +79,8 @@ type openAIWSUpgradeFrame struct {
 // openAIWSUpgradeSession is owned by one turn while busy; its conversation
 // state is only touched by that owner, and read under the lock while idle.
 type openAIWSUpgradeSession struct {
+	omitted   wsOmitted
+	bridge    *wsTurnBridge
 	key       string // empty: never reused
 	accountID int64
 	conn      openAIWSClientConn
@@ -90,12 +92,13 @@ type openAIWSUpgradeSession struct {
 	lastUsed time.Time
 	idle     *time.Timer
 
-	responseID     string
-	lastID         string // also remembered when explicit state prevents automatic increments
-	options        openAIWSUpgradeMembers
-	items          [][sha256.Size]byte // the last request's input, then its answer
-	quietToolTurns int                 // observation only, never changes admission or billing
-	answer         []openAIWSUpgradeMembers
+	prefix     *wsHistoryPrefix // immutable once published
+	responseID string
+	lastID     string // also remembered when explicit state prevents automatic increments
+	options    openAIWSUpgradeMembers
+	items      [][sha256.Size]byte // the last request's input, then its answer
+	evidence   wsTurnEvidence      // observation only, never changes admission or billing
+	answer     []openAIWSUpgradeMembers
 }
 
 // openAIWSUpgradeMembers holds the digest of every member of a JSON object.
@@ -193,12 +196,14 @@ func (u *openAIWSUpgrader) block(accountID int64) {
 // openAIWSUpgradeRoundTrip performs one turn. dispatched is false only when the
 // provider cannot have received a complete request.
 func (s *OpenAIGatewayService) openAIWSUpgradeRoundTrip(req *http.Request, proxyURL string, account *Account) (_ *http.Response, dispatched bool, _ error) {
-	turn, err := newOpenAIWSUpgradeTurn(req, account.ID, proxyURL)
+	parseStart := time.Now()
+	turn, err := s.openaiWSUpgrade.parseUpgradeTurn(req, account.ID, proxyURL)
 	if err != nil {
 		return nil, false, err
 	}
 	ctx, u, started := req.Context(), &s.openaiWSUpgrade, time.Now()
 	sess := u.checkout(ctx, turn)
+	checked := time.Now()
 	for rejected := 0; ; {
 		reused, handshake := sess != nil, http.Header(nil)
 		if sess == nil {
@@ -227,6 +232,7 @@ func (s *OpenAIGatewayService) openAIWSUpgradeRoundTrip(req *http.Request, proxy
 			}
 			return nil, false, err
 		}
+		sent := time.Now()
 		first, eventType, err := sess.next(ctx, nil)
 		if err != nil {
 			u.release(sess, false)
@@ -254,9 +260,20 @@ func (s *OpenAIGatewayService) openAIWSUpgradeRoundTrip(req *http.Request, proxy
 			u.release(sess, false)
 			return openAIWSUpgradeErrorResponse(req, first), true, nil
 		}
+		if !incremental && turn.items != nil && len(turn.input) >= 8 {
+			if hr := wsInspectHistory(turn.input); hr.pairs >= 4 {
+				slog.Info("openai_ws_prior_pairs", "account_id", account.ID, "request_ref", turn.ref,
+					"tool", hr.kind, "pairs", hr.pairs, "same_args_count", hr.sameArgs, "same_output_count", hr.sameResults)
+			}
+		}
 		slog.Info("openai_ws_upgrade_turn", "account_id", account.ID, "body_bytes", req.ContentLength,
 			"sent_bytes", len(frame), "incremental", incremental, "connection_reused", reused, "changed", turn.changed(sess),
-			"first_event_ms", time.Since(started).Milliseconds())
+			"first_event_ms", time.Since(started).Milliseconds(), "request_ref", turn.ref,
+			"prep_ms", started.Sub(parseStart).Milliseconds(), "checkout_ms", checked.Sub(started).Milliseconds(),
+			"send_ms", sent.Sub(checked).Milliseconds(), "upstream_wait_ms", time.Since(sent).Milliseconds(), "memo_items", turn.memoItems, "state_continued", incremental && turn.omitted != sess.omitted)
+		// The session is exclusively owned until release. Only a completed
+		// branch with a usable response ID can supply a prefix on a later turn.
+		sess.prefix = turn.prefix
 		body := &openAIWSUpgradeBody{ctx: ctx, upgrader: u, sess: sess, turn: turn, closed: make(chan struct{})}
 		body.accept(first, eventType)
 		header := openAIWSUpgradeResponseHeader(handshake)
@@ -471,12 +488,16 @@ func (sess *openAIWSUpgradeSession) next(ctx context.Context, closed <-chan stru
 }
 
 type openAIWSUpgradeTurn struct {
-	parent  string // explicit state must never be attached to a sibling branch
-	key     string
-	fields  map[string]json.RawMessage
-	input   []json.RawMessage
-	options openAIWSUpgradeMembers
-	items   [][sha256.Size]byte // nil: this request can neither use nor seed increments
+	omitted   wsOmitted
+	ref       string
+	memoItems int
+	prefix    *wsHistoryPrefix
+	parent    string // explicit state must never be attached to a sibling branch
+	key       string
+	fields    map[string]json.RawMessage
+	input     []json.RawMessage
+	options   openAIWSUpgradeMembers
+	items     [][sha256.Size]byte // nil: this request can neither use nor seed increments
 }
 
 // openAIWSUpgradeVolatileFields do not shape the model context, or are written
@@ -492,6 +513,7 @@ type openAIWSUpgradeScopeKey struct{}
 func scopeOpenAIWSUpgrade(req *http.Request, c *gin.Context) *http.Request {
 	scope := ""
 	if c != nil && c.Request != nil {
+		req = req.WithContext(context.WithValue(req.Context(), wsTurnRefKey{}, wsTurnRef(c.Request.Context())))
 		if key := getAPIKeyFromContext(c); key != nil {
 			if principal := openAIRelayPrincipal(c.Request.Context(), key.UserID, key.ID); principal != "" {
 				encoded, _ := json.Marshal([]string{principal, c.GetHeader("Session-Id"), c.GetHeader(AccountAffinityHeader)})
@@ -503,13 +525,15 @@ func scopeOpenAIWSUpgrade(req *http.Request, c *gin.Context) *http.Request {
 	return req.WithContext(context.WithValue(req.Context(), openAIWSUpgradeScopeKey{}, scope))
 }
 
-func newOpenAIWSUpgradeTurn(req *http.Request, accountID int64, route string) (*openAIWSUpgradeTurn, error) {
+func (u *openAIWSUpgrader) parseUpgradeTurn(req *http.Request, accountID int64, route string) (*openAIWSUpgradeTurn, error) {
 	reader, err := req.GetBody()
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = reader.Close() }()
 	turn := &openAIWSUpgradeTurn{}
+	turn.omitted, _ = req.Context().Value(wsOmittedKey{}).(wsOmitted)
+	turn.ref, _ = req.Context().Value(wsTurnRefKey{}).(string)
 	if err := json.NewDecoder(reader).Decode(&turn.fields); err != nil {
 		return nil, err
 	}
@@ -565,8 +589,10 @@ func newOpenAIWSUpgradeTurn(req *http.Request, accountID int64, route string) (*
 		}
 	}
 	items := make([][sha256.Size]byte, len(turn.input))
-	for i, raw := range turn.input {
-		item, err := decodeOpenAIWSUpgradeItem(raw)
+	prefix, start := u.reuseHistory(turn, items)
+	turn.memoItems = start
+	for i := start; i < len(turn.input); i++ {
+		item, err := decodeOpenAIWSUpgradeItem(turn.input[i])
 		if err != nil {
 			return turn, nil
 		}
@@ -574,15 +600,24 @@ func newOpenAIWSUpgradeTurn(req *http.Request, accountID int64, route string) (*
 			return turn, nil
 		}
 	}
+	if prefix != nil {
+		prefix.items = slices.Clone(items[:min(len(items), wsHistoryMaxItems)])
+		turn.prefix = prefix
+	}
 	turn.items = items
 	return turn, nil
 }
 
 // extends reports whether the request strictly continues the session's last response.
 func (t *openAIWSUpgradeTurn) extends(sess *openAIWSUpgradeSession) bool {
-	known := len(sess.items)
-	return t.items != nil && sess.responseID != "" && len(t.items) > known &&
-		slices.Equal(t.items[:known], sess.items) && maps.Equal(t.options, sess.options)
+	known := t.prefixLen(sess)
+	if known < 0 || t.items == nil || sess.responseID == "" || len(t.items) <= known || !maps.Equal(t.options, sess.options) {
+		return false
+	}
+	if known != len(sess.items) {
+		known = len(sess.items) - len(sess.answer)
+	}
+	return slices.Equal(t.items[:known], sess.items[:known])
 }
 
 // choose picks an idle session: the one with the longest history this request
@@ -807,7 +842,7 @@ func (t *openAIWSUpgradeTurn) frame(sess *openAIWSUpgradeSession) (frame []byte,
 		for name, value := range t.fields {
 			fields[name] = value
 		}
-		if fields["input"], err = marshalOpenAIUpstreamJSON(t.input[len(sess.items):]); err != nil {
+		if fields["input"], err = marshalOpenAIUpstreamJSON(t.input[t.prefixLen(sess):]); err != nil {
 			return nil, false, err
 		}
 		if fields["previous_response_id"], err = json.Marshal(sess.responseID); err != nil {
@@ -822,19 +857,20 @@ func (t *openAIWSUpgradeTurn) frame(sess *openAIWSUpgradeSession) (frame []byte,
 
 // openAIWSUpgradeBody renders one WebSocket turn as an SSE stream.
 type openAIWSUpgradeBody struct {
-	ctx       context.Context
-	upgrader  *openAIWSUpgrader
-	sess      *openAIWSUpgradeSession
-	turn      *openAIWSUpgradeTurn
-	pending   []byte
-	outputs   [][sha256.Size]byte
-	answer    []openAIWSUpgradeMembers
-	doneCount int
-	quietTool bool
-	opaque    bool // an output item could not be identified
-	ended     bool
-	finish    sync.Once
-	closed    chan struct{}
+	hasLocalState bool
+	ctx           context.Context
+	upgrader      *openAIWSUpgrader
+	sess          *openAIWSUpgradeSession
+	turn          *openAIWSUpgradeTurn
+	pending       []byte
+	outputs       [][sha256.Size]byte
+	answer        []openAIWSUpgradeMembers
+	doneCount     int
+	shape         wsTurnShape
+	opaque        bool // an output item could not be identified
+	ended         bool
+	finish        sync.Once
+	closed        chan struct{}
 }
 
 func (b *openAIWSUpgradeBody) Read(p []byte) (int, error) {
@@ -877,7 +913,8 @@ func (b *openAIWSUpgradeBody) accept(data []byte, eventType string) {
 		b.doneCount++
 		// A lone control call may be a legitimate polling action. Record
 		// only the shape, never a client-provided name, argument or result.
-		b.quietTool = b.doneCount == 1 && isWSControlCall(raw)
+		b.shape.add(raw)
+		b.hasLocalState = b.hasLocalState || wsLocalReasoning(raw)
 		items, err := b.turn.answered(raw.Raw)
 		b.opaque = b.opaque || err != nil
 		for _, item := range items {
@@ -898,53 +935,18 @@ func (b *openAIWSUpgradeBody) accept(data []byte, eventType string) {
 		}
 		b.trackControlTurns(data)
 		b.sess.responseID = ""
+		b.sess.bridge = nil
+		b.sess.omitted = b.turn.omitted
 		b.sess.items, b.sess.answer, b.sess.options = nil, nil, nil
 		if id := b.sess.lastID; id != "" && b.turn.items != nil && !b.opaque {
 			b.sess.responseID, b.sess.options = id, b.turn.options
+			b.sess.bridge = b.turnBridge(data)
 			b.sess.items, b.sess.answer = append(slices.Clone(b.turn.items), b.outputs...), b.answer
 		}
 		b.end(true)
 	case eventType == "error" || isOpenAIWSTerminalEvent(eventType):
 		b.ended = true
 		b.end(false)
-	}
-}
-
-func isWSControlCall(item gjson.Result) bool {
-	switch item.Get("type").Str {
-	case "function_call", "custom_tool_call":
-		switch item.Get("name").Str {
-		case "sleep", "list_agents", "js":
-			return true
-		}
-	}
-	return false
-}
-
-// An identical-looking poll can be meaningful. A warning is not a reason
-// to retry, inject instructions, edit an argument, or discard a paid result.
-func (b *openAIWSUpgradeBody) trackControlTurns(data []byte) {
-	s := b.sess
-	n := len(s.items)
-	count := s.quietToolTurns
-	s.quietToolTurns = 0
-	if !b.quietTool || b.opaque || s.lastID == "" || b.turn.items == nil {
-		return
-	}
-	reasoning := gjson.GetBytes(data, "response.usage.output_tokens_details.reasoning_tokens")
-	if reasoning.Type != gjson.Number || reasoning.Raw != "0" {
-		return
-	}
-	s.quietToolTurns = 1
-	if count == 0 || len(b.turn.input) != n+1 || !b.turn.extends(s) {
-		return
-	}
-	switch gjson.GetBytes(b.turn.input[n], "type").Str {
-	case "function_call_output", "custom_tool_call_output":
-		s.quietToolTurns = count + 1
-		if s.quietToolTurns == 4 || s.quietToolTurns%16 == 0 {
-			slog.Warn("openai_ws_zero_reasoning_control_turns", "account_id", s.accountID, "turns", s.quietToolTurns)
-		}
 	}
 }
 

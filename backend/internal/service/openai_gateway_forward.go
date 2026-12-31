@@ -155,6 +155,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			body = reasoningBody
 		}
 	}
+	if account.IsOpenAIApiKey() {
+		ctx = wsRememberOmissions(ctx, canonicalImageIntentBody, body)
+	}
 	// Getoken can terminate a client WebSocket and forward a full HTTP
 	// turn. Codex puts the per-turn Lite indicator in client_metadata.
 	responsesLite := account.IsOpenAI() && (isOpenAIResponsesLiteHeader(c.GetHeader(responsesLiteHeader)) ||
