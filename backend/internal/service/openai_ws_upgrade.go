@@ -120,6 +120,11 @@ func (s *OpenAIGatewayService) doOpenAIResponsesUpstream(req *http.Request, prox
 		return sendHTTP()
 	}
 	size := int(req.ContentLength)
+	// Apply the short-turn policy per authenticated request. Never lower
+	// the learned threshold for other traffic or bypass handshake backoff.
+	if configured > 0 && astraPersistentWS(req) {
+		configured = 1
+	}
 	direct := s.openaiWSUpgrade.wants(account.ID, configured, size)
 	if direct {
 		if resp, dispatched, err := s.openAIWSUpgradeRoundTrip(req, proxyURL, account); dispatched {
@@ -275,7 +280,7 @@ func (s *OpenAIGatewayService) openAIWSUpgradeRoundTrip(req *http.Request, proxy
 		if reused && !sess.lastUsed.IsZero() {
 			idleMS = checked.Sub(sess.lastUsed).Milliseconds()
 		}
-		slog.Info("openai_ws_upgrade_turn", "idle_pongs", sess.idlePongs, "idle_reuse_ms", idleMS, "account_id", account.ID, "body_bytes", req.ContentLength,
+		slog.Info("openai_ws_upgrade_turn", "astra_persistent_scope", astraPersistentWS(req), "idle_pongs", sess.idlePongs, "idle_reuse_ms", idleMS, "account_id", account.ID, "body_bytes", req.ContentLength,
 			"sent_bytes", len(frame), "incremental", incremental, "connection_reused", reused, "changed", turn.changed(sess),
 			"first_event_ms", time.Since(started).Milliseconds(), "request_ref", turn.ref,
 			"prep_ms", started.Sub(parseStart).Milliseconds(), "checkout_ms", checked.Sub(started).Milliseconds(),
