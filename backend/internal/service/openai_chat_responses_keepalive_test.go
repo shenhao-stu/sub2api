@@ -27,6 +27,17 @@ func chatResponsesKeepaliveAccount() *Account {
 	a.Extra = map[string]any{"openai_responses_supported": true}
 	return a
 }
+
+// The pre-header timer sends a named SSE comment. Once upstream headers
+// arrive the scanner owns the writer and sends an empty SSE comment instead.
+// Both are transport-only and must be excluded from the semantic byte count.
+func requireChatResponsesKeepalives(t *testing.T, c *gin.Context, body, frame string) {
+	t.Helper()
+	n := strings.Count(body, frame)
+	require.GreaterOrEqual(t, n, 200)
+	require.Equal(t, len(body)-n*len(frame), OpenAICompactKeepaliveAdjustedWrittenSize(c))
+}
+
 func TestChatResponsesKeepaliveCoversHeaderAndFirstEventWait(t *testing.T) {
 	for _, headers := range []bool{true, false} {
 		t.Run(fmt.Sprintf("headers_%t", headers), func(t *testing.T) {
@@ -54,7 +65,11 @@ func TestChatResponsesKeepaliveCoversHeaderAndFirstEventWait(t *testing.T) {
 				require.Equal(t, "/v1/responses", upstream.requests[0].URL.Path)
 				require.NotEmpty(t, rec.writes)
 				require.LessOrEqual(t, rec.writes[0].Sub(started), time.Second)
-				require.Contains(t, rec.Body.String(), ": keepalive\n\n")
+				frame := ":\n\n"
+				if headers {
+					frame = ": keepalive\n\n"
+				}
+				requireChatResponsesKeepalives(t, c, rec.Body.String(), frame)
 				require.Contains(t, rec.Body.String(), "data: [DONE]")
 				require.Equal(t, 100, result.Usage.InputTokens)
 				require.Equal(t, 7, result.Usage.OutputTokens)
@@ -90,8 +105,7 @@ func TestChatResponsesKeepaliveBeforeRefusalDecisionAndDuringIdle(t *testing.T) 
 				for i := 1; i < len(rec.writes); i++ {
 					require.LessOrEqual(t, rec.writes[i].Sub(rec.writes[i-1]), time.Second)
 				}
-				require.GreaterOrEqual(t, strings.Count(rec.Body.String(), ": keepalive\n\n"), 200)
-				require.Greater(t, c.Writer.Size(), OpenAICompactKeepaliveAdjustedWrittenSize(c))
+				requireChatResponsesKeepalives(t, c, rec.Body.String(), ":\n\n")
 			})
 		})
 	}
@@ -196,7 +210,9 @@ func TestChatResponsesKeepaliveUpstreamCommentsDoNotStarveClient(t *testing.T) {
 		result, err := (&OpenAIGatewayService{cfg: cfg}).handleChatStreamingResponse(&http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(io.MultiReader(readers...))}, c, chatResponsesKeepaliveAccount(), "gemini-4-argon", "gemini-4-argon", "gemini-4-argon", started, openAISilentRefusalMinRequestBodyBytes+1)
 		require.NoError(t, err)
 		require.GreaterOrEqual(t, *result.FirstTokenMs, 205000)
-		require.GreaterOrEqual(t, strings.Count(rec.Body.String(), ": keepalive\n\n"), 200)
+		requireChatResponsesKeepalives(t, c, rec.Body.String(), ":\n\n")
+		require.NotContains(t, rec.Body.String(), ": upstream comment")
+		require.NotEmpty(t, rec.writes)
 		require.LessOrEqual(t, rec.writes[0].Sub(started), time.Second)
 		for i := 1; i < len(rec.writes); i++ {
 			require.LessOrEqual(t, rec.writes[i].Sub(rec.writes[i-1]), time.Second)

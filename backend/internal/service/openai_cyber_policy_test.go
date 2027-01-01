@@ -86,3 +86,18 @@ func TestDetectOpenAICyberPolicy(t *testing.T) {
 		})
 	}
 }
+
+func TestInvalidPromptDoesNotTriggerCyberPenalty(t *testing.T) {
+	for _, body := range []string{
+		`{"error":{"code":"invalid_prompt","message":"Your prompt was flagged by our safety system."}}`,
+		`{"response":{"error":{"code":"invalid_prompt","message":"cyber_policy"}}}`,
+		`{"error":{"type":"invalid_prompt","message":"cyber_policy"}}`,
+	} {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		require.False(t, markOpenAICyberPolicyEvent(c, []byte(body), 400, nil))
+		require.Nil(t, GetOpsCyberPolicy(c))
+	}
+	realPolicy, code, _ := detectOpenAICyberPolicy([]byte(`{"error":{"code":"cyber_policy"}}`))
+	require.True(t, realPolicy)
+	require.Equal(t, "cyber_policy", code)
+}

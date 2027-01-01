@@ -172,7 +172,10 @@ func (s *GatewayService) DiagnoseModelAvailabilityExcluding(ctx context.Context,
 		diag, _ := loadDiag()
 		return diag
 	}
-	return s.modelAvailabilityDiagCache.getOrLoad(key, loadDiag)
+	return s.modelAvailabilityDiagCache.getOrLoadSnapshot(key, func() (modelAvailabilityDiagnosisSnapshot, bool) {
+		diag, cacheable := loadDiag()
+		return modelAvailabilityDiagnosisSnapshot{diagnosis: diag}, cacheable
+	}).diagnosis
 }
 
 // Consult explicit routes only on a selection failure. Paused accounts never

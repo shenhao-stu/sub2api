@@ -868,6 +868,17 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 	writeError compatErrorWriter,
 	requestedModel ...string,
 ) (*OpenAIForwardResult, error) {
+	return s.handleCompatErrorResponseWithCode(resp, c, account, writeError, nil, requestedModel...)
+}
+
+func (s *OpenAIGatewayService) handleCompatErrorResponseWithCode(
+	resp *http.Response,
+	c *gin.Context,
+	account *Account,
+	writeError compatErrorWriter,
+	writeCodedError func(*gin.Context, int, string, string, string),
+	requestedModel ...string,
+) (*OpenAIForwardResult, error) {
 	body := s.readUpstreamErrorBody(resp)
 	body = s.redactAgentIdentitySensitiveBody(context.Background(), account, body)
 	if isOpenAIClientRestriction(resp.StatusCode, body) {
@@ -1028,6 +1039,65 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 	if IsUpstreamQuotaExhausted(resp.StatusCode, body) {
 		clientMsg = UpstreamQuotaExhaustedMessage
 	}
-	writeError(c, resp.StatusCode, errType, clientMsg)
+	var code string
+	if writeCodedError != nil && resp.StatusCode == http.StatusBadRequest {
+		code = publicCompatBadRequestCode(body)
+	}
+	if code != "" {
+		writeCodedError(c, resp.StatusCode, errType, clientMsg, code)
+	} else {
+		writeError(c, resp.StatusCode, errType, clientMsg)
+	}
 	return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
+}
+
+// Only expose known error categories. A message prefix or an arbitrary
+// provider-specific string is not a structured client error code.
+func publicCompatBadRequestCode(body []byte) string {
+	if !gjson.ValidBytes(body) {
+		return ""
+	}
+	field := gjson.GetBytes(body, "error.code")
+	if field.Type != gjson.String {
+		return ""
+	}
+	code := strings.TrimSpace(field.Str)
+	if code == "upstream_error" || code == "invalid_function_parameters" || isOpenAIStreamDeterministicClientErrorCode(code) {
+		return code
+	}
+	return ""
+}
+func isOpenAIStreamDeterministicClientErrorCode(code string) bool {
+	switch strings.ToLower(strings.TrimSpace(code)) {
+	case "invalid_request",
+		"invalid_request_error",
+		"bad_request_error",
+		"invalid_argument",
+		"invalid_value",
+		"invalid_type",
+		"invalid_prompt",
+		"invalid_json_schema",
+		"invalid_encrypted_content",
+		"invalid_image",
+		"invalid_image_format",
+		"invalid_image_url",
+		"invalid_base64_image",
+		"invalid_file",
+		"missing_required_parameter",
+		"unknown_parameter",
+		"unsupported_value",
+		"unsupported_parameter",
+		"context_length_exceeded",
+		"context_too_large",
+		"string_above_max_length",
+		"integer_below_min_value",
+		"array_above_max_length",
+		"previous_response_not_found",
+		"thinking_signature_invalid",
+		"cyber_policy",
+		"content_policy_violation":
+		return true
+	default:
+		return false
+	}
 }

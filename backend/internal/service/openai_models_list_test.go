@@ -199,6 +199,32 @@ func TestFetchOpenAIModelsListRevalidatesUpstreamETag(t *testing.T) {
 	require.EqualValues(t, 2, calls.Load())
 }
 
+func TestProjectAccountModelsFilteredPassthroughPreservesSourceNames(t *testing.T) {
+	account := newCodexModelsAPIKeyTestAccount("https://models.example/v1")
+	account.Extra = map[string]any{"openai_passthrough": true, "openai_passthrough_model_filter": true}
+	account.Credentials["model_mapping"] = map[string]any{
+		"public": "secret-target", "missing": "secret-target", "allowed-*": "ignored",
+	}
+	require.True(t, openAISchedulingModelSupported(context.Background(), account, "public", false))
+	require.True(t, openAISchedulingModelSupported(context.Background(), account, "allowed-a", false))
+	require.False(t, openAISchedulingModelSupported(context.Background(), account, "secret-target", false))
+	require.False(t, openAISchedulingModelSupported(context.Background(), account, "outside", false))
+	for _, tc := range []struct {
+		codex bool
+		input string
+		want  string
+	}{
+		{false, `{"data":[{"id":"public","owned_by":"original"},{"id":"secret-target"},{"id":"allowed-a"},{"id":"outside"}]}`, `{"data":[{"id":"public","owned_by":"original"},{"id":"allowed-a"}]}`},
+		{true, `{"models":[{"slug":"public","display_name":"Original"},{"slug":"secret-target"},{"slug":"allowed-a"},{"slug":"outside"}]}`, `{"models":[{"slug":"public","display_name":"Original"},{"slug":"allowed-a"}]}`},
+	} {
+		raw := []byte(tc.input)
+		got, err := projectAccountModelAliases(raw, account, nil, tc.codex)
+		require.NoError(t, err)
+		require.JSONEq(t, tc.want, string(got))
+		require.Equal(t, tc.input, string(raw), "shared discovery bytes must not be overwritten")
+	}
+}
+
 func TestProjectAccountModelsPassthroughIgnoresStaleMappings(t *testing.T) {
 	account := newCodexModelsAPIKeyTestAccount("https://models.example/v1")
 	account.Extra = map[string]any{"openai_passthrough": true}

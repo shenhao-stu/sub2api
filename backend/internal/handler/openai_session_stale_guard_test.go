@@ -138,7 +138,7 @@ func testSessionStale409Handler(t *testing.T, heartbeat, retry409, terminalGuard
 						}
 						require.Equal(t, "原会话与账号当前授权或出口已不一致，请新建会话；本次未切换账号。", gjson.Get(response, prefix+"message").String())
 						if !heartbeat {
-							require.Equal(t, "60", rec.Header().Get("Retry-After"))
+							require.Empty(t, rec.Header().Get("Retry-After"), "non-429 errors must not impose an upstream cooldown")
 						}
 
 					}
