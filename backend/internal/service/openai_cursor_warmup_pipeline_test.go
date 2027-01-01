@@ -156,7 +156,7 @@ func TestCursorMixedShape_JSONRoundtrip(t *testing.T) {
 
 // TestCursorMixedShape_StripsUnsupportedFields mirrors the strip loop in
 // ForwardAsChatCompletions (isResponsesShape branch). Cursor cloud sends
-// prompt_cache_retention, safety_identifier, metadata and stream_options
+// prompt_cache_retention, safety_identifier, metadata, stream_options and stop
 // as top-level Responses API parameters, which Codex upstreams reject with
 // "Unsupported parameter: ...". The fix must remove them from the raw body
 // before it is forwarded, for BOTH OAuth and API Key account types.
@@ -168,6 +168,7 @@ func TestCursorMixedShape_StripsUnsupportedFields(t *testing.T) {
 		"safety_identifier": "cursor-user-xyz",
 		"metadata": {"trace_id":"abc","caller":"cursor"},
 		"stream_options": {"include_usage": true},
+		"stop": ["STOP_HERE"],
 		"input": [{"role":"user","content":"hi"}]
 	}`)
 
@@ -185,6 +186,8 @@ func TestCursorMixedShape_StripsUnsupportedFields(t *testing.T) {
 		}
 	}
 
+	// Check stop independently so dropping it from the production list is caught.
+	require.False(t, gjson.GetBytes(result, "stop").Exists())
 	// All unsupported fields must be gone.
 	for _, field := range cursorResponsesUnsupportedFields {
 		assert.False(t, gjson.GetBytes(result, field).Exists(),

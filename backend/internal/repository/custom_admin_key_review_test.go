@@ -206,12 +206,16 @@ func TestScopedAdminReviewConcurrentRotation(t *testing.T) {
 
 type scopedReviewSchedulerCache struct {
 	service.SchedulerCache
+	retired      map[int64]bool
 	accounts     map[int64]*service.Account
 	deleted      []int64
 	beforeDelete func(int64)
 }
 
 func (c *scopedReviewSchedulerCache) SetAccount(_ context.Context, a *service.Account) error {
+	if c.retired[a.ID] {
+		return nil
+	}
 	c.accounts[a.ID] = a
 	return nil
 }
@@ -222,4 +226,12 @@ func (c *scopedReviewSchedulerCache) DeleteAccount(_ context.Context, id int64) 
 	delete(c.accounts, id)
 	c.deleted = append(c.deleted, id)
 	return nil
+}
+
+func (c *scopedReviewSchedulerCache) RetireAccount(ctx context.Context, id int64) error {
+	if c.retired == nil {
+		c.retired = make(map[int64]bool)
+	}
+	c.retired[id] = true
+	return c.DeleteAccount(ctx, id)
 }

@@ -51,11 +51,32 @@ func TestForwardPreservesMaxInPayloadAndUsage(t *testing.T) {
 				usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
 				billingRepo := &openAIRecordUsageBillingRepoStub{result: &UsageBillingApplyResult{Applied: true}}
 				usageService := newOpenAIRecordUsageServiceWithBillingRepoForTest(usageRepo, billingRepo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
-				err = usageService.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+				input := &OpenAIRecordUsageInput{
 					Result: result, Account: account, User: &User{ID: 21}, APIKey: &APIKey{ID: 22, Group: &Group{RateMultiplier: 1}},
-				})
-				require.NoError(t, err)
+				}
+				if tc.upstream == "future-model" {
+					// The synthetic alias is unpriced. A failed settlement must not
+					// consume its billing key or write a successful zero-cost log.
+					result.RequestID = "resp_max_test"
+					require.ErrorIs(t, usageService.RecordUsage(context.Background(), input), ErrModelPricingUnavailable)
+					require.Zero(t, billingRepo.calls)
+					require.Zero(t, usageRepo.calls)
+					// Supply a test-only tariff, then settle the same synthetic
+					// receipt without sending another request to the upstream.
+					usageService.billingService.pricingService = &PricingService{pricingData: map[string]*LiteLLMModelPricing{
+						tc.upstream: {InputCostPerToken: 1e-6, OutputCostPerToken: 3e-6},
+					}}
+				}
+				require.NoError(t, usageService.RecordUsage(context.Background(), input))
 				require.NotNil(t, usageRepo.lastLog)
+				if tc.upstream == "future-model" {
+					require.Equal(t, 1, billingRepo.calls)
+					require.Equal(t, 1, usageRepo.calls)
+					require.InDelta(t, 7e-6, usageRepo.lastLog.TotalCost, 1e-12)
+					require.InDelta(t, 7e-6*usageService.cfg.Default.RateMultiplier, usageRepo.lastLog.ActualCost, 1e-12)
+				}
+				require.NotNil(t, usageRepo.lastLog.ReasoningEffort)
+				require.NotNil(t, usageRepo.lastLog.RequestedReasoningEffort)
 				require.Equal(t, "max", *usageRepo.lastLog.ReasoningEffort)
 				require.Equal(t, "max", *usageRepo.lastLog.RequestedReasoningEffort)
 			})

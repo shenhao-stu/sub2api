@@ -102,7 +102,16 @@ func (r *contentModerationTestRepo) CountFlaggedByUserSince(ctx context.Context,
 		if log.UserID == nil || *log.UserID != userID || !log.Flagged || log.Action == ContentModerationActionHashBlock {
 			continue
 		}
-		if excludeCyberPolicy && log.Action == ContentModerationActionCyberPolicy {
+		if log.Action == "image_safety" || strings.EqualFold(strings.TrimSpace(log.HighestCategory), "openai_safety:invalid_prompt") {
+			continue
+		}
+		if log.Mode == ContentModerationModeCyberLogOnly || log.Mode == ContentModerationModeRiskControlLogOnly {
+			continue
+		}
+		if excludeCyberPolicy &&
+			(log.Action == ContentModerationActionCyberPolicy ||
+				log.Action == "claude_safeguard" ||
+				log.Action == "openai_safety") {
 			continue
 		}
 		if log.CreatedAt.IsZero() || log.CreatedAt.Before(since) {

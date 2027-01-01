@@ -113,10 +113,16 @@ func TestHandle429_AnthropicRetryAfterCapsAtSevenDays(t *testing.T) {
 	account := &Account{ID: 2, Platform: PlatformAnthropic, Type: AccountTypeAPIKey}
 	headers := http.Header{}
 	headers.Set("Retry-After", "9999999") // > 7d：不可信，退回兜底
+	before := time.Now()
 	svc.handle429(context.Background(), account, headers, []byte(vm2apiQuota429Body))
+	after := time.Now()
 
-	require.Zero(t, repo.ifLaterCalls)
-	require.Equal(t, 1, repo.rateLimitCalls, "超上限的 Retry-After 视为无效，走兜底秒数")
+	// 超过七天的值无效。仅用配置的五秒兜底，且不能覆盖已写入的更晚重置点。
+	require.Equal(t, 1, repo.ifLaterCalls)
+	require.Zero(t, repo.rateLimitCalls)
+	require.Equal(t, account.ID, repo.lastRateLimitID)
+	require.False(t, repo.ifLaterReset.Before(before.Add(5*time.Second)))
+	require.False(t, repo.ifLaterReset.After(after.Add(5*time.Second)))
 }
 
 func TestHandle429_AnthropicRetryAfterAppliesEvenWhenFallbackDisabled(t *testing.T) {
@@ -155,10 +161,13 @@ func TestHandle429_AnthropicNoRetryAfterStillUsesFallback(t *testing.T) {
 	account := &Account{ID: 5, Platform: PlatformAnthropic, Type: AccountTypeAPIKey}
 	before := time.Now()
 	svc.handle429(context.Background(), account, http.Header{}, []byte(vm2apiQuota429Body))
+	after := time.Now()
 
-	require.Zero(t, repo.ifLaterCalls)
-	require.Equal(t, 1, repo.rateLimitCalls)
-	require.False(t, repo.lastRateLimitReset.Before(before.Add(7*time.Second)))
+	require.Equal(t, 1, repo.ifLaterCalls)
+	require.Zero(t, repo.rateLimitCalls, "无 Retry-After 的短兜底不得无条件重写冷却")
+	require.Equal(t, account.ID, repo.lastRateLimitID)
+	require.False(t, repo.ifLaterReset.Before(before.Add(7*time.Second)))
+	require.False(t, repo.ifLaterReset.After(after.Add(7*time.Second)))
 }
 
 func TestHandle429_AnthropicUnifiedHeaderStillWinsOverRetryAfter(t *testing.T) {

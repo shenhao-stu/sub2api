@@ -159,7 +159,7 @@ func testOpenAIHTTP503HandlerWithHeartbeat(t *testing.T, responseBody string, te
 					require.NotContains(t, rec.Body.String(), "private.fixture.invalid")
 					require.NotContains(t, rec.Body.String(), "sk-privatefixture")
 					if !heartbeat {
-						require.Equal(t, "60", rec.Header().Get("Retry-After"))
+						require.Empty(t, rec.Header().Get("Retry-After"), "non-429 errors must not impose an upstream cooldown")
 					}
 					wantAttempts := int32(1)
 					if !terminalGuard {
